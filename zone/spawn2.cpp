@@ -292,7 +292,9 @@ bool Spawn2::Process() {
 	IsDespawned = false;
 
 	if (raid_target_spawnpoint && zone && !zone->GuildOneRaidWindowOpen()) {
-		if (npcthis) {
+		// Closing the quake window blocks new spawns without removing living targets.
+		// Turning quakes off or removing the zone from quake scope still clears them.
+		if (npcthis && (!RuleB(Quarm, EnableQuakes) || !zone->GuildOneQuakeEnabled())) {
 			npcthis->Depop(false);
 		}
 		return true;
