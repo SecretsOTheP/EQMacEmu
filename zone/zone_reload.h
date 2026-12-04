@@ -24,7 +24,7 @@
 
 class ZoneReload {
 public:
-	static void HotReloadQuests(bool force_repop = false);
+	static void HotReloadQuests(bool force_repop = false, bool allow_repop = true);
 };
 
 

@@ -1635,7 +1635,7 @@ bool Zone::Process() {
 
 	if (EndQuake_Timer->Check())
 	{
-		const bool clear_guild_one_raids =
+		const bool end_pvp_quake =
 			zone->IsPVPZone() &&
 			zone->GetGuildID() == 1 &&
 			!zone->GuildOneTimedRaidSpawnsEnabled();
@@ -1643,9 +1643,9 @@ bool Zone::Process() {
 		EndQuake_Timer->Disable();
 		memset(&last_quake_struct, 0, sizeof(ServerEarthquakeImminent_Struct));
 
-		if (clear_guild_one_raids) {
-			entity_list.Message(Chat::Default, Chat::Yellow, "Druzzil Ro's magic begins to fade. Time and space are once again whole. Creatures in PVP have despawned.");
-			ZoneReload::HotReloadQuests(true);
+		if (end_pvp_quake) {
+			entity_list.Message(Chat::Default, Chat::Yellow, "Druzzil Ro's magic begins to fade. Time and space are once again whole. Living raid targets remain in the zone.");
+			ZoneReload::HotReloadQuests(false, false);
 		}
 	}
 
