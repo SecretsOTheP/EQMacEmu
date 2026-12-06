@@ -2160,8 +2160,9 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 						(item->ID == 28104 && spell_id == 3107) || // Fervid Gloves of the Warder
 						(item->ID == 28661 && spell_id == 3713) || // Shawl of Eternal Forces
 						(item->ID == 10580 && spell_id == 346) ||  // Shrunken Goblin Skull Earring
-						(item->ID == 27731 && spell_id == 998))) {  // Dark Cloak of the Sky
-						buff_duration_override = 4 * 60 * 60 / 6; // Buff ticks are six seconds.
+						(item->ID == 27731 && spell_id == 998) ||  // Dark Cloak of the Sky
+						(item->ID == 8752 && spell_id == 2599))) { // Carved Avian Mask
+						buff_duration_override = 60 * 60 / 6; // Buff ticks are six seconds.
 					}
 				}
 				if (!SpellOnTarget(spell_id, spell_target, false, true, resist_adjust, isproc, 0, isrecourse, recourse_level, buff_duration_override)) {
