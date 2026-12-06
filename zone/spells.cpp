@@ -2149,7 +2149,22 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 				return(false);
 			}
 			if (isproc || slot == CastingSlot::Item) {
-				if (!SpellOnTarget(spell_id, spell_target, false, true, resist_adjust, isproc, 0, isrecourse, recourse_level)) {
+				int buff_duration_override = 0;
+				if (IsClient() && slot == CastingSlot::Item && inventory_slot != 0xFFFFFFFF && !isrecourse) {
+					const auto* instance = CastToClient()->GetInv()[inventory_slot];
+					const auto* item = instance ? instance->GetItem() : nullptr;
+					// Grim Aura and Haste are shared. Match both the item and its click spell.
+					if (item && (
+						(item->ID == 28920 && spell_id == 2980) || // Twilight Shroud
+						(item->ID == 26604 && spell_id == 2978) || // Koadic's Robe of Heightened Focus
+						(item->ID == 28104 && spell_id == 3107) || // Fervid Gloves of the Warder
+						(item->ID == 28661 && spell_id == 3713) || // Shawl of Eternal Forces
+						(item->ID == 10580 && spell_id == 346) ||  // Shrunken Goblin Skull Earring
+						(item->ID == 27731 && spell_id == 998))) {  // Dark Cloak of the Sky
+						buff_duration_override = 4 * 60 * 60 / 6; // Buff ticks are six seconds.
+					}
+				}
+				if (!SpellOnTarget(spell_id, spell_target, false, true, resist_adjust, isproc, 0, isrecourse, recourse_level, buff_duration_override)) {
 					if (IsDireCharmSpell(spell_id)) {
 						if (casting_spell_type == 1)
 							InterruptSpell();
@@ -2811,7 +2826,7 @@ bool Mob::CancelMagicShouldAggro(uint16 spell_id, Mob* spelltar)
 // and if you don't want effects just return false. interrupting here will
 // break stuff
 //
-bool Mob::SpellOnTarget(uint16 spell_id, Mob* spelltar, bool reflect, bool use_resist_adjust, int16 resist_adjust, bool isproc, uint16 ae_caster_id, bool isrecourse, int recourse_spell_level)
+bool Mob::SpellOnTarget(uint16 spell_id, Mob* spelltar, bool reflect, bool use_resist_adjust, int16 resist_adjust, bool isproc, uint16 ae_caster_id, bool isrecourse, int recourse_spell_level, int buff_duration_override)
 {
 	// well we can't cast a spell on target without a target
 	if(!spelltar) {
@@ -3451,8 +3466,17 @@ bool Mob::SpellOnTarget(uint16 spell_id, Mob* spelltar, bool reflect, bool use_r
 
 	if (IsClient() && IsBuffSpell(spell_id))
 	{
-		int caster_spell_level = spells[spell_id].classes[GetClass() - 1];
-		CastToClient()->ApplyDurationFocus(spell_id, buffslot, spelltar, isrecourse ? recourse_spell_level : caster_spell_level);
+		if (buff_duration_override > 0 && buffslot >= 0 && buff_target->buffs[buffslot].spellid == spell_id)
+		{
+			auto& buff = buff_target->buffs[buffslot];
+			buff.ticsremaining = buff_duration_override + 1; // Keep the normal extra tick on application.
+			buff.UpdateClient = true; // Sync the client's timer on the next buff tick.
+		}
+		else
+		{
+			int caster_spell_level = spells[spell_id].classes[GetClass() - 1];
+			CastToClient()->ApplyDurationFocus(spell_id, buffslot, spelltar, isrecourse ? recourse_spell_level : caster_spell_level);
+		}
 	}
 
 	if (IsClient() && (IsSpecialDurationSpell(spell_id) || (current_buff_refresh && IsPlayerIllusionSpell(spell_id))))
