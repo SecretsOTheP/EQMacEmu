@@ -1369,11 +1369,20 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 		}
 	}
 
-	// Check for consumables and Reagent focus items
-	// first check for component reduction
-	if(IsClient() && RequiresComponents(spell_id) && 
-		(slot != CastingSlot::Item || 
-		(slot == CastingSlot::Item && !CastToClient()->ClickyOverride()))) 
+	// Talisman Gate is shared by several items. Exempt only the Binden click.
+	constexpr uint16 talisman_gate_spell_id = 3046;
+	constexpr uint32 binden_concerrentia_item_id = 28296;
+	bool binden_click = false;
+	if (IsClient() && slot == CastingSlot::Item && spell_id == talisman_gate_spell_id &&
+	    inventory_slot != 0xFFFFFFFF)
+	{
+		const auto* item = CastToClient()->GetInv()[inventory_slot];
+		binden_click = item && item->GetItem()->ID == binden_concerrentia_item_id;
+	}
+
+	// Check for consumables and reagent focus items.
+	if (IsClient() && !binden_click && RequiresComponents(spell_id) &&
+	    (slot != CastingSlot::Item || !CastToClient()->ClickyOverride()))
 	{
 		Log(Logs::Detail, Logs::Spells, "Spell %d: requires a component.", spell_id);
 
