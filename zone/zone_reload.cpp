@@ -21,10 +21,10 @@
 #include "zone_reload.h"
 #include "quest_parser_collection.h"
 
-void ZoneReload::HotReloadQuests(bool force_repop)
+void ZoneReload::HotReloadQuests(bool force_repop, bool allow_repop)
 {
 	BenchTimer timer;
-	const bool repop = force_repop || RuleB(HotReload, QuestsRepopWithReload);
+	const bool repop = allow_repop && (force_repop || RuleB(HotReload, QuestsRepopWithReload));
 
 	entity_list.ClearAreas();
 
