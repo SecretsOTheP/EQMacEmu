@@ -109,6 +109,11 @@ extern volatile bool is_zone_loaded;
 extern WorldServer worldserver;
 extern FastMath g_Math;
 
+// Self-only player illusions are extended to this many ticks (1 hour)...
+static constexpr int PLAYER_ILLUSION_EXTENDED_TICS = 600;
+// ...but only when the spell's base DB duration is at least this long (10 minutes).
+static constexpr int PLAYER_ILLUSION_MIN_BASE_TICS = 100;
+
 using EQ::spells::CastingSlot;
 
 // this is run constantly for every mob
@@ -2537,6 +2542,14 @@ int Mob::CalcBuffDuration(Mob *caster, Mob *target, uint16 spell_id, int32 caste
 			}
 		}
 	}
+
+	// Self-only player illusions (spells and clickies) last at least one hour.
+	// Gated on the spell's base DB duration rather than the level-scaled result, so
+	// low-clicklevel items (Mask of Deception, Guise of the Deceiver) qualify while
+	// short combat transformations (Avatar of Fear, Boon of the Garou) and bard songs do not.
+	if (caster == target && caster->IsClient() && IsPlayerIllusionSpell(spell_id) && !IsBardSong(spell_id) &&
+	    duration >= PLAYER_ILLUSION_MIN_BASE_TICS && res > 0 && res < PLAYER_ILLUSION_EXTENDED_TICS)
+		res = PLAYER_ILLUSION_EXTENDED_TICS;
 
 	if (caster == target && (target->aabonuses.IllusionPersistence || target->spellbonuses.IllusionPersistence ||
 				 target->itembonuses.IllusionPersistence) &&
