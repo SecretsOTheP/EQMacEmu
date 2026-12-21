@@ -31,7 +31,6 @@ public:
 	void CastGroupSpell(Lua_Mob caster, int spell_id, uint32 group_id);
 	int GroupCount(uint32 group_id);
 	int RaidCount();
-	bool CanRaidEngageRaidTarget(uint32 guild_id);
 	uint32 GetGroup(const char *c);
 	uint32 GetGroup(Lua_Client c);
 	void SplitExp(uint32 exp, Lua_Mob other);

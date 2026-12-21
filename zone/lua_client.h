@@ -206,7 +206,6 @@ public:
 	void ClearZoneFlag(int zone_id);
 	bool HasZoneFlag(int zone_id);
 	bool CanRaidWillIntoPopZone(int zone_id);
-	void MessageGuildInstanceEntryDenied(uint32 guild_id, uint32 zone_id);
 	void SendZoneFlagInfo(Lua_Client to);
 	void SetAATitle(const char *title);
 	int GetClientVersion();

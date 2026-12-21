@@ -32,8 +32,6 @@ CREATE TABLE IF NOT EXISTS guild_activity_status (
     KEY discord_pending (discord_notice_pending, changed_at)
 ) ENGINE = InnoDB;
 
--- STAFF ONLY - DO NOT PUBLISH: the shell-guild flag (shell_flag, guild_instance_boss_kills) is a
--- staff tool. Leave it out of player patch notes, Discord announcements and in-game text.
 -- One row per raid boss killed in a private guild instance. Pruned after 30 days.
 CREATE TABLE IF NOT EXISTS guild_instance_boss_kills (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,

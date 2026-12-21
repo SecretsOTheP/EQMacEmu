@@ -2687,7 +2687,6 @@ void NPC::CreateCorpse(Mob* killer, int32 dmg_total, bool &corpse_bool)
 		corpse->ProcessLootLockouts(clientKiller, this);
 	}
 
-	// STAFF ONLY - DO NOT PUBLISH in player patch notes.
 	// Shell-guild audit: who took part in a raid boss kill inside a private guild instance.
 	if (zone && zone->GetGuildID() > 1 && zone->GetGuildID() != GUILD_NONE && IsRaidTarget()) {
 		std::vector<std::string> ids;

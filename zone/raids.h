@@ -111,10 +111,14 @@ public:
 	static bool MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_id, uint32 zone_id);
 	static bool IsTimekeeperManagedInstance(uint32 zone_id);
 	static bool CanEnterGuildInstance(Client& client, uint32 guild_id, uint32 zone_id);
+	static bool CheckGuildActivity(uint32 guild_id, Client* client = nullptr, bool allow_on_error = false);
+	bool CanEngageTimeGuild(uint32 guild_id);
 	static void MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint32 zone_id);
 	static bool CanUseGuildInstanceOnLogin(uint32 character_id, uint32 guild_id, uint32 zone_id);
 	static bool IsGuildMembersOnlyInstance(uint32 guild_id, uint32 zone_id);
-	bool	CanRaidEngageRaidTarget(uint32 guild_id, uint32 instance_zone_id = 0, uint32 character_id = 0);
+	bool	CanRaidEngageRaidTarget(uint32 guild_id);
+	bool	CanRaidEngageRaidTarget(uint32 guild_id, uint32 instance_zone_id, uint32 character_id);
+	inline bool GetEngageCachedResult() { return raid_engage_check_result; }
 	uint32	GetHighestLevel();
 	uint32	GetHighestLevel2();
 	uint32	GetLowestLevel();
@@ -202,6 +206,10 @@ protected:
 	uint32 LootType;
 	bool disbandCheck;
 	bool forceDisband;
+	bool raid_engage_check_result = true;
+	uint32 time_activity_checked_at = 0;
+	uint32 time_activity_checked_for = 0;
+	bool time_activity_allowed = false;
 	uint32 guild_online_checked_at = 0;
 	uint32 guild_online_checked_for = 0;
 	bool guild_online_eligible = false;

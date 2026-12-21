@@ -225,12 +225,18 @@ void Client::Handle_OP_ZoneChange(const EQApplicationPacket *app) {
 	    (target_zone_id != zone->GetZoneID() || target_zone_guild_id != zone->GetGuildID()) &&
 	    Admin() < RuleI(GM, MinStatusToZoneAnywhere) &&
 	    Admin() < RuleI(Quarm, MinStatusToZoneIntoAnyGuildZone)) {
-		if (!Raid::CanEnterGuildInstance(*this, target_zone_guild_id, target_zone_id)) {
+		if (target_zone_id == Zones::POTIMEA || target_zone_id == Zones::POTIMEB) {
+			if (!Raid::CheckGuildActivity(target_zone_guild_id, this)) {
+				SendZoneCancel(zc);
+				return;
+			}
+		} else if (!Raid::CanEnterGuildInstance(*this, target_zone_guild_id, target_zone_id)) {
 			Raid::MessageGuildInstanceEntryDenied(*this, target_zone_guild_id, target_zone_id);
 			SendZoneCancel(zc);
 			return;
 		}
 	}
+
 
 	/* Check for Valid Zone */
 	const char *target_zone_name = ZoneName(target_zone_id);
@@ -1374,7 +1380,8 @@ bool Client::CanBeInZone(uint32 zoneid, uint32 guild_id, bool* raid_access_denie
 
 	uint32 target_zone_guild_id = zone->GetGuildID();
 
-	if (zoneid == 0 && target_zone_guild_id > 1 && target_zone_guild_id != GUILD_NONE &&
+	if (zoneid == 0 && target_zone_id != Zones::POTIMEA && target_zone_id != Zones::POTIMEB &&
+	    target_zone_guild_id > 1 && target_zone_guild_id != GUILD_NONE &&
 	    !Raid::CanUseGuildInstanceOnLogin(CharacterID(), target_zone_guild_id, target_zone_id)) {
 		if (!Raid::MessageGuildInstanceLeaderLevelRequired(*this, target_zone_guild_id, target_zone_id)) {
 			Message(Chat::Red, "You or the host guild are no longer eligible for this guild instance.");
@@ -1422,7 +1429,9 @@ bool Client::CanBeInZone(uint32 zoneid, uint32 guild_id, bool* raid_access_denie
 					missing_raid_access = true;
 				}
 
-				if (raid && !Raid::CanEnterGuildInstance(*this, target_zone_guild_id, target_zone_id))
+				if (raid && !(target_zone_id == Zones::POTIMEA || target_zone_id == Zones::POTIMEB
+					? raid->CanRaidEngageRaidTarget(target_zone_guild_id)
+					: Raid::CanEnterGuildInstance(*this, target_zone_guild_id, target_zone_id)))
 				{
 					Log(Logs::Detail, Logs::Character, "[CLIENT] Character does not meet guild id requirement and is in an ineligible raid force (%d / %d) ", GuildID(), target_zone_guild_id);
 					if (!can_recover_raid_access) return false;
@@ -1508,7 +1517,10 @@ bool Client::CheckZoneAccessWithGrace()
 
 	if (allowed && planar && !staff && pop_raid_willing_combat_recheck &&
 		RuleB(Quarm, AllowGuildInstanceBoot) && zone->GetGuildID() != GUILD_NONE && zone->GetGuildID() != 1) {
-		if (!Raid::CanEnterGuildInstance(*this, zone->GetGuildID(), zone->GetZoneID())) {
+		auto* raid = GetRaid();
+		const bool time_zone = zone->GetZoneID() == Zones::POTIMEA || zone->GetZoneID() == Zones::POTIMEB;
+		if (time_zone ? (!raid || !raid->CanRaidEngageRaidTarget(zone->GetGuildID()))
+			: !Raid::CanEnterGuildInstance(*this, zone->GetGuildID(), zone->GetZoneID())) {
 			allowed = false;
 			raid_access_denied = true;
 		} else {
@@ -1522,11 +1534,7 @@ bool Client::CheckZoneAccessWithGrace()
 		zone->GetGuildID() > 1 && zone->GetGuildID() != GUILD_NONE;
 	bool activity_denied = false;
 	if (RuleB(Quarm, EnableGuildActivityGate) && activity_monitored && (allowed || raid_access_denied)) {
-		auto activity = database.QueryDatabase(fmt::format(
-			"SELECT COALESCE(s.eligible, 0) OR EXISTS (SELECT 1 FROM account a WHERE a.force_guild_id = g.id) "
-			"FROM guilds g LEFT JOIN guild_activity_status s ON s.guild_id = g.id WHERE g.id = {}",
-			zone->GetGuildID()), false);
-		if (activity.Success() && (activity.RowCount() == 0 || Strings::ToUnsignedInt((*activity.begin())[0]) == 0)) {
+		if (!Raid::CheckGuildActivity(zone->GetGuildID(), nullptr, true)) {
 			allowed = false;
 			raid_access_denied = true;
 			activity_denied = true;

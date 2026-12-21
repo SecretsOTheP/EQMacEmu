@@ -328,6 +328,26 @@ void Doors::HandleClick(Client* sender, uint8 trigger, bool floor_port)
 		if (guild_zone_door) {
 			if (pvp_opted_in) {
 				zoneguildid = 1;
+			} else if (zoneid == Zones::POTIMEA || zoneid == Zones::POTIMEB) {
+				Raid* player_raid = sender->GetRaid();
+				if (!player_raid)
+				{
+					sender->Message(Chat::Red, "You are unable to enter a guild instance because you are not a part of a raid containing at least a guild officer as its leader with %i guild members present, and %i players at or above level %i present total.",
+						RuleI(Quarm, AutomatedRaidRotationRaidGuildMemberCountRequirement),
+						RuleI(Quarm, AutomatedRaidRotationRaidNonMemberCountRequirement),
+						RuleI(Quarm, AutomatedRaidRotationRaidGuildLevelRequirement));
+					return;
+				}
+
+				if (!player_raid->CanRaidEngageRaidTarget(player_raid->GetLeaderGuildID()))
+				{
+					sender->Message(Chat::Red, "You are unable to enter a guild instance because you are not a part of a raid containing at least a guild officer as its leader with %i guild members present, and %i players at or above level %i present total.",
+						RuleI(Quarm, AutomatedRaidRotationRaidGuildMemberCountRequirement),
+						RuleI(Quarm, AutomatedRaidRotationRaidNonMemberCountRequirement),
+						RuleI(Quarm, AutomatedRaidRotationRaidGuildLevelRequirement));
+					return;
+				}
+				zoneguildid = player_raid->GetLeaderGuildID();
 			} else {
 				auto* raid = sender->GetRaid();
 				const auto raid_guild_id = raid ? raid->GetLeaderGuildID() : GUILD_NONE;
@@ -345,6 +365,20 @@ void Doors::HandleClick(Client* sender, uint8 trigger, bool floor_port)
 		if (sender->GuildID() == 1 && zoneguildid != GUILD_NONE && zoneguildid != sender->GuildID())
 		{
 			sender->Message(Chat::Red, "You are unable to enter a guild instance that isn't your own because you are part of Guild < >.");
+			return;
+		}
+
+		if (guild_zone_door && (zoneid == Zones::POTIMEA || zoneid == Zones::POTIMEB) && zoneguildid > 1 && zoneguildid != GUILD_NONE && !guild_mgr.IsGuildRaidEnabled(zoneguildid))
+		{
+			sender->Message(Chat::Red, "You are unable to enter a guild instance as you haven't contacted customer support to enable it. Please contact us via #petition in Discord to gain access.");
+			return;
+		}
+
+		if (guild_zone_door && (zoneid == Zones::POTIMEA || zoneid == Zones::POTIMEB) &&
+			zoneguildid > 1 && zoneguildid != GUILD_NONE &&
+			sender->Admin() < RuleI(GM, MinStatusToZoneAnywhere) &&
+			sender->Admin() < RuleI(Quarm, MinStatusToZoneIntoAnyGuildZone) &&
+			!Raid::CheckGuildActivity(zoneguildid, sender)) {
 			return;
 		}
 

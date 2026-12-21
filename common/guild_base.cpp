@@ -220,7 +220,7 @@ constexpr const char* GuildActivityRequiredLogTypes = "2,3,4,12,14,22,30,33,45,4
 constexpr uint32 GuildActivityRequiredLogTypeCount = 10;
 constexpr uint32 GuildActivityEventMinSpreadHours = 20;
 constexpr uint32 GuildActivityZoningEvent = 2;
-// STAFF ONLY - DO NOT PUBLISH: keep the shell-guild flag out of player patch notes and in-game text.
+
 // Shell-guild flag: over the last GuildShellWindowDays, if host-guild members made up less than
 // GuildShellMinMemberPercent of raid boss kill participants (at least GuildShellMinKills kills),
 // staff are alerted. Flag only; nothing is locked.

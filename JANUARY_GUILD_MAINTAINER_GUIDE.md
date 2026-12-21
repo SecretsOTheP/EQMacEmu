@@ -32,7 +32,7 @@ Audience: maintainers and reviewers working on Project Quarm. The server owner d
 | Daily check | 6 AM Central with DST; hourly retry on failure | `GuildActivitySchedule::ToCentral`, `ShouldAttempt`, `MarkSuccessful` and world activity block. |
 | Activity launch grace | 14 days | `2026_12_18_Guild_Activity_Gate.sql` uses one-time floor marker. Keep abandonment opt-in separate. |
 | Raid instance mode | Restore/Slow Down; Timekeeper cooldown absent | `Quarm:EnableGuildInstanceRespawnControl`, `Quarm:InstanceMinimumSpawnTime`, `guild_instance_respawns:{id}`; Quests `potranquility/Timekeeper_of_Druzzil_Ro.lua`; zone spawn/admission helpers. |
-| Public Time trial min | 7 | Quests `potimea/player.lua`, `PUBLIC_MIN_TRIAL_RAIDERS`. |
+| Time trial dial minimum | 7 | Quests `potimea/player.lua`; legacy book and outsider gates retain their existing raid-rule thresholds. |
 | PoAir rainbow | 600 s recluse cooldown; 3600 s raid/group key authorization | Quests `poair/player.lua`, `RAINBOW_RECLUSE_COOLDOWN_SECONDS`, `RAINBOW_AUTHORIZATION_SECONDS`. |
 
 ## How the important paths fit together
@@ -84,3 +84,7 @@ Keep lifecycle transactions/locks and the deletion/evacuation path intact for pa
 ## Required migrations
 
 Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. Apply the activity migration on release day to initialize the 14-day activity grace period.
+
+## Plane of Time exceptions
+
+The existing AutomatedRaidRotationRaidGuildMemberCountRequirement, AutomatedRaidRotationRaidNonMemberCountRequirement and AutomatedRaidRotationRaidGuildLevelRequirement rules remain on the legacy Plane of Time path. Other private planes use the new two-player eligibility checks. The activity gate is also enforced for private Time; legacy Time raid-size, officer and level rules remain. The activity entry denial text includes the current six-account, level-46, seven-day policy; update it alongside the governing constants. The Time helper marker uses an eight-day quest-global; it must continue to outlast the applicable foreign save for its loot restriction to be effective.

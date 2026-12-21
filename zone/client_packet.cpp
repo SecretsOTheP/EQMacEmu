@@ -714,6 +714,16 @@ void Client::CompleteConnect()
 		Message(Chat::Red, "You are running on an older version of the client. Please run the patcher or manually download the server files.");
 	}
 
+	// Deny a fresh login to sealed Time immediately; the ordinary occupancy
+	// check below provides the in-zone grace for a seal that occurs while playing.
+	if (zone && (zone->GetZoneID() == Zones::POTIMEA || zone->GetZoneID() == Zones::POTIMEB) &&
+		Admin() < RuleI(GM, MinStatusToZoneAnywhere) &&
+		Admin() < RuleI(Quarm, MinStatusToZoneIntoAnyGuildZone) &&
+		!Raid::CheckGuildActivity(zone->GetGuildID(), this, true)) {
+		ReturnToTranquility();
+		return;
+	}
+
 	//enforce some rules..
 	if (!CheckZoneAccessWithGrace()) {
 		if (pop_raid_willing_grace_timer.Enabled()) {

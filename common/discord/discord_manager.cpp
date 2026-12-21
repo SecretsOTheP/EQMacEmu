@@ -410,7 +410,7 @@ bool SendGuildLeadershipNotifications(Database& database)
 	// Monthly guild activity report (owner decision 2026-12-18): one report per Central month
 	// instead of a post per guild. World sets 'guild_activity_report_due' to the current Central
 	// month (YYYY-MM) after every successful 6 AM check; this sends it once per month.
-	// STAFF ONLY - DO NOT PUBLISH: the report lists shell-flagged guilds.
+
 	auto report_due = database.QueryDatabase(fmt::format(
 		"SELECT d.value, TRIM(w.webhook_url), (SELECT COUNT(DISTINCT day.`key`) FROM data_buckets day "
 		"WHERE day.`key` >= CONCAT('guild_activity_skipped_day:', DATE_FORMAT(STR_TO_DATE(CONCAT(d.value,'-01'),'%Y-%m-%d') - INTERVAL 1 MONTH,'%Y-%m'), '-01') "

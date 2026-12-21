@@ -3379,6 +3379,12 @@ bool Zone::CanClientEngage(Client* initiator, Mob* target)
 	if (GetGuildID() == 1)
 		return true;
 
+	if (GetZoneID() == Zones::POTIMEA || GetZoneID() == Zones::POTIMEB) {
+		Raid* raid = initiator->GetRaid();
+		if (!raid)
+			return false;
+		return raid->CanEngageTimeGuild(GetGuildID());
+	}
 	return Raid::CanEnterGuildInstance(*initiator, GetGuildID(), GetZoneID());
 }
 

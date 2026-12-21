@@ -31,11 +31,6 @@ int Lua_Raid::RaidCount() {
 	return self->RaidCount();
 }
 
-bool Lua_Raid::CanRaidEngageRaidTarget(uint32 guild_id) {
-	Lua_Safe_Call_Bool();
-	return self->CanRaidEngageRaidTarget(guild_id);
-}
-
 uint32 Lua_Raid::GetGroup(const char *c) {
 	Lua_Safe_Call_Int();
 	return self->GetGroup(c);
@@ -136,7 +131,6 @@ luabind::scope lua_register_raid() {
 		.def("CastGroupSpell", (void(Lua_Raid::*)(Lua_Mob,int,uint32))&Lua_Raid::CastGroupSpell)
 		.def("GroupCount", (int(Lua_Raid::*)(uint32))&Lua_Raid::GroupCount)
 		.def("RaidCount", (int(Lua_Raid::*)(void))&Lua_Raid::RaidCount)
-		.def("CanRaidEngageRaidTarget", &Lua_Raid::CanRaidEngageRaidTarget)
 		.def("GetGroup", (uint32(Lua_Raid::*)(const char*))&Lua_Raid::GetGroup)
 		.def("SplitExp", (void(Lua_Raid::*)(uint32,Lua_Mob))&Lua_Raid::SplitExp)
 		.def("GetTotalRaidDamage", (uint32(Lua_Raid::*)(Lua_NPC))&Lua_Raid::GetTotalRaidDamage)

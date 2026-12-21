@@ -589,6 +589,50 @@ bool Raid::MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_
 	return true;
 }
 
+bool Raid::CheckGuildActivity(uint32 guild_id, Client* client, bool allow_on_error)
+{
+	if (!RuleB(Quarm, EnableGuildActivityGate) || guild_id <= 1 || guild_id == GUILD_NONE) {
+		return true;
+	}
+	auto activity = database.QueryDatabase(fmt::format(
+		"SELECT COALESCE(s.eligible, 0) OR EXISTS (SELECT 1 FROM account a WHERE a.force_guild_id = g.id), "
+		"COALESCE(s.active_accounts, 0) FROM guilds g LEFT JOIN guild_activity_status s ON s.guild_id = g.id "
+		"WHERE g.id = {}", guild_id), false);
+	if (!activity.Success()) {
+		if (client && !allow_on_error) {
+			client->Message(Chat::Red, "Guild activity eligibility could not be verified. Please try again shortly.");
+		}
+		return allow_on_error;
+	}
+	if (activity.RowCount() != 0 && Strings::ToUnsignedInt((*activity.begin())[0]) != 0) {
+		return true;
+	}
+	if (client) {
+		const auto active = activity.RowCount() == 0 ? 0 : Strings::ToUnsignedInt((*activity.begin())[1]);
+		client->Message(Chat::Red, "Druzzil Ro's voice echoes in your mind. 'This guild's thread is too thin to hold its own planes. "
+			"At least 6 members on separate accounts, level 46 or higher, must each play 2 hours and demonstrate activity within 7 days. "
+			"Active now: %u. The check runs daily at 6 AM.'", active);
+	}
+	return false;
+}
+
+bool Raid::CanEngageTimeGuild(uint32 guild_id)
+{
+	if (!raid_engage_check_result) {
+		return false;
+	}
+	if (!RuleB(Quarm, EnableGuildActivityGate)) {
+		return true;
+	}
+	const auto now = Timer::GetTimeSeconds();
+	if (time_activity_checked_at != now || time_activity_checked_for != guild_id) {
+		time_activity_checked_at = now;
+		time_activity_checked_for = guild_id;
+		time_activity_allowed = CheckGuildActivity(guild_id, nullptr, true);
+	}
+	return time_activity_allowed;
+}
+
 void Raid::MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint32 zone_id)
 {
 	if (MessageGuildInstanceLeaderLevelRequired(client, guild_id, zone_id)) {
@@ -604,18 +648,10 @@ void Raid::MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint
 		return;
 	}
 	if (!guild_mgr.IsGuildRaidEnabled(guild_id)) {
-		client.Message(Chat::Red, "Raid instances have not been enabled for the host guild.");
+		client.Message(Chat::Red, "You are unable to enter a guild instance as you haven't contacted customer support to enable it. Please contact us via #petition in Discord to gain access.");
 		return;
 	}
-	auto activity = database.QueryDatabase(fmt::format(
-		"SELECT COALESCE(s.eligible, 0) OR EXISTS (SELECT 1 FROM account a WHERE a.force_guild_id = g.id), "
-		"COALESCE(s.active_accounts, 0) FROM guilds g LEFT JOIN guild_activity_status s ON s.guild_id = g.id "
-		"WHERE g.id = {}", guild_id));
-	if (RuleB(Quarm, EnableGuildActivityGate) && activity.Success() && (activity.RowCount() == 0 || Strings::ToUnsignedInt((*activity.begin())[0]) == 0)) {
-		const auto active = activity.RowCount() == 0 ? 0 : Strings::ToUnsignedInt((*activity.begin())[1]);
-		client.Message(Chat::Red, "Druzzil Ro's voice echoes in your mind. 'This guild's thread is too thin to hold its own planes. "
-			"At least 6 members on separate accounts, level 46 or higher, must each play 2 hours and demonstrate activity within 7 days. "
-			"Active now: %u. The check runs daily at 6 AM.'", active);
+	if (!CheckGuildActivity(guild_id, &client)) {
 		return;
 	}
 
@@ -697,6 +733,29 @@ bool Raid::IsGuildMembersOnlyInstance(uint32 guild_id, uint32 zone_id)
 		return zone->InstanceRespawnsEnabled();
 	}
 	return Zone::GuildInstanceRespawnsEnabledFor(guild_id);
+}
+
+bool Raid::CanRaidEngageRaidTarget(uint32 guild_id)
+{
+
+	if (guild_id == 1)
+		return true;
+
+	bool has_raid_officer = IsGuildOfficerInRaidOfGuild(guild_id);
+
+	if (!has_raid_officer)
+		return false;
+
+	uint32 present_members = GetPresentMembersFromGuildID(guild_id);
+	uint32 raid_count = RaidCount();
+
+	if (present_members < RuleI(Quarm, AutomatedRaidRotationRaidGuildMemberCountRequirement))
+		return false;
+
+	if (raid_count < RuleI(Quarm, AutomatedRaidRotationRaidNonMemberCountRequirement))
+		return false;
+
+	return true;
 }
 
 bool Raid::CanRaidEngageRaidTarget(uint32 guild_id, uint32, uint32 character_id)
@@ -2028,6 +2087,10 @@ void Raid::VerifyRaid()
 	}
 
 	guild_online_checked_at = 0;
+	time_activity_checked_at = 0;
+	if (zone && zone->GetGuildID() != GUILD_NONE && (zone->GetZoneID() == Zones::POTIMEA || zone->GetZoneID() == Zones::POTIMEB)) {
+		raid_engage_check_result = CanRaidEngageRaidTarget(zone->GetGuildID());
+	}
 
 }
 
