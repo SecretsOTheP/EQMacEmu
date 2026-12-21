@@ -1560,7 +1560,7 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 
 	// Active forum accounts (alts on one forum account count once) and boss kill mix per guild.
 	auto guilds = query(fmt::format(
-		"SELECT g.id, g.name, g.activity_gate_floor, s.guild_id IS NULL, COALESCE(s.eligible, 0), COALESCE(s.shell_flag, 0), "
+		"SELECT g.id, g.name, s.guild_id IS NULL, COALESCE(s.eligible, 0), COALESCE(s.shell_flag, 0), "
 		"COALESCE(act.accounts, 0), COALESCE(k.kills, 0), COALESCE(k.participants, 0), COALESCE(k.host_members, 0), "
 		"EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id) "
 		"FROM guilds g "
@@ -1593,18 +1593,17 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 	for (auto row : guilds) {
 		const auto guild_id = Strings::ToUnsignedInt(row[0]);
 		const std::string guild_name = row[1] ? row[1] : "";
-		const auto floor = Strings::ToUnsignedInt(row[2]);
-		const bool new_row = Strings::ToUnsignedInt(row[3]) != 0;
-		const bool was_eligible = Strings::ToUnsignedInt(row[4]) != 0;
-		const bool was_shell = Strings::ToUnsignedInt(row[5]) != 0;
-		const auto accounts = Strings::ToUnsignedInt(row[6]);
-		const auto kills = Strings::ToUnsignedInt(row[7]);
-		const auto participants = Strings::ToUnsignedInt(row[8]);
-		const auto host_members = Strings::ToUnsignedInt(row[9]);
+		const bool new_row = Strings::ToUnsignedInt(row[2]) != 0;
+		const bool was_eligible = Strings::ToUnsignedInt(row[3]) != 0;
+		const bool was_shell = Strings::ToUnsignedInt(row[4]) != 0;
+		const auto accounts = Strings::ToUnsignedInt(row[5]);
+		const auto kills = Strings::ToUnsignedInt(row[6]);
+		const auto participants = Strings::ToUnsignedInt(row[7]);
+		const auto host_members = Strings::ToUnsignedInt(row[8]);
 
 		// Server-assigned guilds are staff-run and exempt, as they are from abandonment.
-		const bool server_assigned = Strings::ToUnsignedInt(row[10]) != 0;
-		const bool eligible = accounts >= GuildActivityMinAccounts || now < floor || server_assigned;
+		const bool server_assigned = Strings::ToUnsignedInt(row[9]) != 0;
+		const bool eligible = accounts >= GuildActivityMinAccounts || server_assigned;
 		const bool shell = kills >= GuildShellMinKills && participants > 0 &&
 			static_cast<uint64>(host_members) * 100 < static_cast<uint64>(participants) * GuildShellMinMemberPercent;
 		const bool changed = !new_row && (eligible != was_eligible || shell != was_shell);
@@ -1615,7 +1614,7 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 			"SELECT {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {7}, 0 FROM guilds WHERE id = {0} "
 			"ON DUPLICATE KEY UPDATE active_accounts = {1}, eligible = {2}, shell_flag = {3}, boss_kills = {4}, "
 			"boss_participants = {5}, boss_host_members = {6}, checked_at = {7}, "
-			// Staff get the monthly report instead of a post per change (owner, 2026-12-18).
+			// Staff get the weekly report instead of a post per change.
 			"changed_at = IF({8}, {7}, changed_at), discord_notice_pending = 0",
 			guild_id, accounts, eligible ? 1 : 0, shell ? 1 : 0, kills, participants, host_members, now,
 			changed ? 1 : 0)).Success()) {

@@ -586,6 +586,9 @@ int main(int argc, char** argv) {
 					static_cast<unsigned>(central_date.month()));
 				const auto skipped_day = fmt::format("guild_activity_skipped_day:{}-{:02}", month,
 					static_cast<unsigned>(central_date.day()));
+				const std::chrono::year_month_day report_week{GuildActivitySchedule::ReportWeekStart(now)};
+				const auto week = fmt::format("{:04}-{:02}-{:02}", static_cast<int>(report_week.year()),
+					static_cast<unsigned>(report_week.month()), static_cast<unsigned>(report_week.day()));
 				if (guild_mgr.CheckGuildActivity(broadcasts, &skip_reason)) {
 					// Clear the outage latch on success. Any queued staff notice is independent,
 					// so an unsent alert survives recovery until the Discord worker delivers it.
@@ -593,8 +596,8 @@ int main(int argc, char** argv) {
 						"('guild_activity_skip_alerted', 'guild_activity_report_due')").Success() ||
 						!database.QueryDatabase(fmt::format(
 							"INSERT INTO data_buckets (`key`, `value`, expires) VALUES ('guild_activity_report_due', '{}', 0)",
-							month)).Success()) {
-						LogError("Could not queue the monthly guild activity report; will retry in one hour.");
+							week)).Success()) {
+						LogError("Could not queue the weekly guild activity report; will retry in one hour.");
 					} else {
 						guild_activity_schedule.MarkSuccessful(now);
 					}

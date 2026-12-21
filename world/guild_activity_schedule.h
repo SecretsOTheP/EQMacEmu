@@ -28,6 +28,13 @@ public:
 		return {day, duration_cast<minutes>(local - day)};
 	}
 
+	static std::chrono::sys_days ReportWeekStart(Clock::time_point now)
+	{
+		using namespace std::chrono;
+		const auto central_day = ToCentral(now).day;
+		return central_day - days{weekday{central_day}.iso_encoding() - 1};
+	}
+
 	bool ShouldAttempt(Clock::time_point now)
 	{
 		using namespace std::chrono;

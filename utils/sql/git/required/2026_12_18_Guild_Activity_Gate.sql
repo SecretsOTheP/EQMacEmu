@@ -46,22 +46,17 @@ CREATE TABLE IF NOT EXISTS guild_instance_boss_kills (
     KEY killed_at (killed_at)
 ) ENGINE = InnoDB;
 
--- Existing guilds keep their instances for 14 days while activity history builds up.
--- New guilds start at 0 and must earn access. Record the launch initialization
--- once, so a repeated migration cannot grandfather guilds created after launch.
-ALTER TABLE guilds ADD COLUMN IF NOT EXISTS activity_gate_floor INT UNSIGNED NOT NULL DEFAULT 0;
+-- Activity enforcement launches disabled for every ruleset; the daily eligibility
+-- calculation and weekly report still run. The marker makes this initialization
+-- one-time so reapplying the migration cannot undo a later GM enable.
 START TRANSACTION;
-SET @activity_gate_launch_done = EXISTS (
-    SELECT 1 FROM data_buckets WHERE `key` = 'guild_activity_gate_launch_epoch'
+SET @activity_gate_init_done = EXISTS (
+    SELECT 1 FROM data_buckets WHERE `key` = 'guild_activity_manual_enable_initialized'
 );
-SET @activity_gate_launch_epoch = UNIX_TIMESTAMP();
-UPDATE guilds
-SET activity_gate_floor = @activity_gate_launch_epoch + 14 * 86400
-WHERE id > 1 AND activity_gate_floor = 0 AND @activity_gate_launch_done = 0;
-INSERT IGNORE INTO guild_activity_status (guild_id, eligible, checked_at, changed_at)
-SELECT id, 1, @activity_gate_launch_epoch, @activity_gate_launch_epoch
-FROM guilds WHERE id > 1 AND @activity_gate_launch_done = 0;
+INSERT INTO rule_values (ruleset_id, rule_name, rule_value, notes)
+SELECT ruleset_id, 'Quarm:EnableGuildActivityGate', 'false', 'Realm-wide GM emergency switch'
+FROM rule_sets WHERE @activity_gate_init_done = 0
+ON DUPLICATE KEY UPDATE rule_value = VALUES(rule_value);
 INSERT INTO data_buckets (`key`, `value`, expires)
-SELECT 'guild_activity_gate_launch_epoch', CAST(@activity_gate_launch_epoch AS CHAR), 0
-WHERE @activity_gate_launch_done = 0;
+SELECT 'guild_activity_manual_enable_initialized', '1', 0 WHERE @activity_gate_init_done = 0;
 COMMIT;

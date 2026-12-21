@@ -22,15 +22,16 @@ Audience: maintainers and reviewers working on Project Quarm. The server owner d
 | Slot reuse | 1 hour | `GuildIdReuseDelay`; allocator and cleanup. |
 | Raid leader unlock | 46 | `Raid::GuildInstanceLeaderMinLevel` in raids.h; unlock notification and related player-facing text. |
 | Admission player level | 46 | `Raid::GuildInstancePlayerMinLevel` in raids.h, entry and engage checks. |
-| Activity threshold | 6 distinct forum accounts | `GuildActivityMinAccounts` in guild_base.cpp; update the fixed numbers in raid denial text and monthly Discord formatting/count labels if changed. |
+| Activity threshold | 6 distinct forum accounts | `GuildActivityMinAccounts` in guild_base.cpp; update the fixed numbers in raid denial text and weekly Discord formatting/count labels if changed. |
 | Activity level | 46 | `GuildActivityMinLevel`; separate from admission/unlock constants, update wording accordingly. |
 | Time played | 120 minutes | `GuildActivityMinMinutes`; snapshot `character_data.time_played` measured in minutes. |
-| Activity window | 7 days | `GuildActivityWindowDays`; affects snapshots, event-query range, settings retention check and continuity oldest-history cutoff. Update denial and monthly message. |
+| Activity window | 7 days | `GuildActivityWindowDays`; affects snapshots, event-query range, settings retention check and continuity oldest-history cutoff. Update denial and weekly message. |
 | Qualifying gameplay | Event IDs 3,4,12,14,22,30,33,45,46 | `GuildActivityEventTypes`; keep required log list/count in sync and include zoning ID 2 as heartbeat only. IDs map to `common/events/player_events.h`. |
 | Two sittings | At least 20 hours between first and last qualifying gameplay event | `GuildActivityEventMinSpreadHours`; `CheckGuildActivity` HAVING expression. |
-| Staff shell audit | 30 days, at least 3 kills, under 90% host members | `GuildShellWindowDays`, `GuildShellMinKills`, `GuildShellMinMemberPercent` and Discord monthly summary. Staff flag only; does not control access. Audit classification is `raid_target` only. |
+| Staff shell audit | 30 days, at least 3 kills, under 90% host members | `GuildShellWindowDays`, `GuildShellMinKills`, `GuildShellMinMemberPercent` and Discord weekly summary. Staff flag only; does not control access. Audit classification is `raid_target` only. |
 | Daily check | 6 AM Central with DST; hourly retry on failure | `GuildActivitySchedule::ToCentral`, `ShouldAttempt`, `MarkSuccessful` and world activity block. |
-| Activity launch grace | 14 days | `2026_12_18_Guild_Activity_Gate.sql` uses one-time floor marker. Keep abandonment opt-in separate. |
+| Activity launch | Off until staff enables | `Quarm:EnableGuildActivityGate` defaults off; the one-time activity migration initializes all existing rulesets off. Daily calculations continue. |
+| Weekly activity report | Monday 6 AM Central (catch up after a missed check) | `GuildActivitySchedule::ReportWeekStart`, world queues one report per Central week; UCS sends the report. |
 | Raid instance mode | Restore/Slow Down; Timekeeper cooldown absent | `Quarm:EnableGuildInstanceRespawnControl`, `Quarm:InstanceMinimumSpawnTime`, `guild_instance_respawns:{id}`; Quests `potranquility/Timekeeper_of_Druzzil_Ro.lua`; zone spawn/admission helpers. |
 | Time trial dial minimum | 7 | Quests `potimea/player.lua`; legacy book and outsider gates retain their existing raid-rule thresholds. |
 | PoAir rainbow | 600 s recluse cooldown; 3600 s raid/group key authorization | Quests `poair/player.lua`, `RAINBOW_RECLUSE_COOLDOWN_SECONDS`, `RAINBOW_AUTHORIZATION_SECONDS`. |
@@ -55,7 +56,7 @@ Each requires GM administrator status 100 or higher, supports only `on` or `off`
 | `#guild activity on\|off` | Suspend or restore the minimum guild activity restriction on private instance entry/engagement and the in-zone grace check. The daily calculation continues so the gate can resume using current eligibility. | `Quarm:EnableGuildActivityGate` |
 | `#guild auto on\|off` | Suspend or restore automatic warnings and disbands for GM-armed guild inactivity timers. Existing timer timestamps are retained; an expired armed timer can disband when auto is restored. | `Quarm:EnableGuildAutomaticAbandonment` |
 
-All three default on. Existing guild abandonment remains opt-in per guild. `#guild abandonment <id> off` cancels an individual timer.
+Activity enforcement defaults off; loot lockouts and global automatic-abandonment enforcement default on. Existing guild abandonment remains opt-in per guild. `#guild abandonment <id> off` cancels an individual timer.
 
 ## Common edit recipes
 
@@ -83,7 +84,7 @@ Keep lifecycle transactions/locks and the deletion/evacuation path intact for pa
 
 ## Required migrations
 
-Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. Apply the activity migration on release day to initialize the 14-day activity grace period.
+Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. Apply the activity migration before deploying its binaries; enforcement remains off until staff explicitly runs `#guild activity on`. Wait for a successful weekly report and review projected eligibility before enabling the gate, ideally outside raid prime time. Until the first successful check, guilds without eligibility rows would be sealed if enforcement were enabled.
 
 ## Plane of Time exceptions
 
