@@ -796,7 +796,7 @@ bool ZoneDatabase::LoadCharacterData(uint32 character_id, PlayerProfile_Struct* 
 		pp->expAA = atoi(row[r]); r++;											 // "aa_exp,                    "
 		pp->aapoints = atoi(row[r]); r++;										 // "aa_points,                 "
 		pp->boatid = atoi(row[r]); r++;											 // "boatid,					"
-		strncpy(pp->boat, row[r], 32); r++;										 // "boatname					"
+		strn0cpy(pp->boat, row[r] ? row[r] : "", sizeof(pp->boat)); r++;										 // "boatname					"
 		pp->showhelm = atobool(row[r]); r++;									 // "showhelm,					"
 		pp->fatigue = atoi(row[r]); r++;										 // "fatigue,					"
 		m_epp->aa_effects = atoi(row[r]); r++;									 // "`e_aa_effects`,			"

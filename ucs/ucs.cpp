@@ -95,7 +95,7 @@ void CatchSignal(int sig_num) {
 
 void PlayerEventQueueListener() {
 	while (caught_loop == 0) {
-		discord_manager.ProcessMessageQueue();
+		discord_manager.ProcessMessageQueue(database);
 		Sleep(100);
 	}
 }

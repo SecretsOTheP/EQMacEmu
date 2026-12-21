@@ -701,7 +701,12 @@ void Corpse::CalcCorpseName() {
 }
 
 bool Corpse::Save() {
-	if (!is_player_corpse) {
+	return SaveToGuildInstance(zone ? zone->GetGuildID() : GUILD_NONE);
+}
+
+bool Corpse::SaveToGuildInstance(uint32 guild_id) {
+	// A late loot-window acknowledgement can reach a detached corpse before depop.
+	if (!is_player_corpse || (player_corpse_depop && corpse_db_id == 0)) {
 		return true;
 	}
 	if (!is_corpse_changed) {
@@ -754,18 +759,18 @@ bool Corpse::Save() {
 
 	/* Create New Corpse*/
 	if (corpse_db_id == 0) {
-		corpse_db_id = database.SaveCharacterCorpse(char_id, corpse_name, zone->GetZoneID(), zone->GetGuildID(), ce, m_Position);
+		corpse_db_id = database.SaveCharacterCorpse(char_id, corpse_name, zone->GetZoneID(), guild_id, ce, m_Position);
 		if(!IsEmpty() && RuleB(Character, UsePlayerCorpseBackups))
 		{
-			database.SaveCharacterCorpseBackup(corpse_db_id, char_id, corpse_name, zone->GetZoneID(), zone->GetGuildID(), ce, m_Position);
+			database.SaveCharacterCorpseBackup(corpse_db_id, char_id, corpse_name, zone->GetZoneID(), guild_id, ce, m_Position);
 		}
 	}
 	/* Update Corpse Data */
 	else {
-		corpse_db_id = database.UpdateCharacterCorpse(corpse_db_id, char_id, corpse_name, zone->GetZoneID(), zone->GetGuildID(), ce, m_Position, IsRezzed());
+		corpse_db_id = database.UpdateCharacterCorpse(corpse_db_id, char_id, corpse_name, zone->GetZoneID(), guild_id, ce, m_Position, IsRezzed());
 		if(!IsEmpty() && RuleB(Character, UsePlayerCorpseBackups))
 		{
-			database.UpdateCharacterCorpseBackup(corpse_db_id, char_id, corpse_name, zone->GetZoneID(), zone->GetGuildID(), ce, m_Position, IsRezzed());
+			database.UpdateCharacterCorpseBackup(corpse_db_id, char_id, corpse_name, zone->GetZoneID(), guild_id, ce, m_Position, IsRezzed());
 		}
 	}
 
@@ -806,6 +811,44 @@ void Corpse::DepopNPCCorpse() {
 
 void Corpse::DepopPlayerCorpse() {
 	player_corpse_depop = true;
+}
+
+void Corpse::EvacuateFromGuildInstance()
+{
+	if (!IsPlayerCorpse() || player_corpse_depop || !zone) {
+		return;
+	}
+
+	if (being_looted_by != 0xFFFFFFFF) {
+		if (auto* looter = entity_list.GetClientByID(being_looted_by)) {
+			CloseLootWindow(looter);
+		}
+	}
+	for (const auto& name : GetLegacyItemLooters()) {
+		if (auto* looter = entity_list.GetClientByName(name.c_str())) {
+			CloseLootWindow(looter);
+		}
+	}
+	ResetLegacyItemLooterSet();
+
+	// The deletion transaction moved the saved row already. Flush any pending
+	// corpse changes into the public copy and detach the old entity without resaving it.
+	SaveToGuildInstance(GUILD_NONE);
+	if (corpse_db_id == 0) {
+		LogError("Could not save the player corpse for [{}] during guild evacuation.", GetOwnerName());
+		return;
+	}
+
+	const auto db_id = corpse_db_id;
+	player_corpse_depop = true;
+	corpse_db_id = 0;
+	auto packet = new ServerPacket(ServerOP_SpawnPlayerCorpse, sizeof(SpawnPlayerCorpse_Struct));
+	auto* spawn = reinterpret_cast<SpawnPlayerCorpse_Struct*>(packet->pBuffer);
+	spawn->player_corpse_id = db_id;
+	spawn->zone_id = zone->GetZoneID();
+	spawn->GuildID = GUILD_NONE;
+	worldserver.SendPacket(packet);
+	safe_delete(packet);
 }
 
 uint32 Corpse::CountItems() {
@@ -963,6 +1006,7 @@ bool Corpse::Process() {
 
 	if (corpse_delay_timer.Check()) {
 		allowed_looters.clear();
+		lockout_removed_looters.clear();
 		corpse_delay_timer.Disable();
 		return true;
 	}
@@ -1113,27 +1157,57 @@ void Corpse::SetDecayTimer(uint32 decaytime) {
 		corpse_decay_timer.Start(decaytime);
 }
 
+static bool IsTimeLootHelper(Client* client)
+{
+	if (!zone || zone->GetZoneID() != Zones::POTIMEB || zone->GetGuildID() <= 1 || zone->GetGuildID() == GUILD_NONE) {
+		return false;
+	}
+
+	// A helper's restriction survives zoning and reconnects. Check it before
+	// awarding either coin or items, including special loot-window paths.
+	auto result = database.QueryDatabase(fmt::format(
+		"SELECT 1 FROM quest_globals WHERE charid = {} AND npcid = 0 AND zoneid = 0 "
+		"AND name = 'time_quarm_helper_{}' AND value = '1' "
+		"AND (expdate IS NULL OR expdate > UNIX_TIMESTAMP()) LIMIT 1",
+		client->CharacterID(), zone->GetGuildID()));
+	return !result.Success() || result.RowCount() != 0;
+}
+
+bool Corpse::IsLootLockoutDenied(Client* client, bool notify) const
+{
+	if (!IsNPCCorpse() || !RuleB(Quarm, EnableRaidLootLockoutEnforcement)) {
+		return false;
+	}
+	if (IsTimeLootHelper(client)) {
+		if (notify) {
+			client->Message(Chat::Red, "You are helping this raid with an active Plane of Time loot lockout.");
+		}
+		return true;
+	}
+
+	const auto* name = client->GetCleanName();
+	// Players who earned a new lockout on this kill may loot its corpse.
+	const bool denied = denied_looters.find(name) != denied_looters.end() ||
+		(npctype_id != 0 && loot_lockout_timer > 0 &&
+		 temporarily_allowed_looters.find(name) == temporarily_allowed_looters.end() &&
+		 client->IsLootLockedOutOfNPC(npctype_id));
+	if (denied && notify) {
+		client->Message(Chat::Red, "You were locked out of this creature and cannot loot its corpse.");
+	}
+	return denied;
+}
+
 bool Corpse::CanPlayerLoot(std::string playername) {
-	uint8 looters = 0;
+	const bool bypass_lockout = !RuleB(Quarm, EnableRaidLootLockoutEnforcement);
+	const auto has_permission = [&](const std::string& name) {
+		return allowed_looters.count(name) != 0 || (bypass_lockout && lockout_removed_looters.count(name) != 0);
+	};
 
 	Client* c = entity_list.GetClientByName(playername.c_str());
 
 	if(c)
 	{
-
-		if (npctype_id != 0 && loot_lockout_timer > 0)
-		{
-			auto temporarily_allowed_itr = temporarily_allowed_looters.find(playername);
-
-			if (temporarily_allowed_itr == temporarily_allowed_looters.end() && c->IsLootLockedOutOfNPC(npctype_id))
-			{
-				c->Message(Chat::Red, "You were locked out of this creature on its death, and are not eligible to loot.");
-				return false;
-			}
-		}
-
-		if (denied_looters.find(playername) != denied_looters.end()) {
-			c->Message(Chat::Red, "You are not allowed to loot this NPC as you are locked out of the creature in question.");
+		if (IsLootLockoutDenied(c, true)) {
 			return false;
 		}
 
@@ -1159,7 +1233,7 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 		allow looting of the corpse if the raid looters can loot the corpse
 		*/
 		if (c->HasRaid()) {
-			if (allowed_looters.find(c->GetCleanName()) == allowed_looters.end())
+			if (!has_permission(c->GetCleanName()))
 			{
 				Raid* raid = c->GetRaid();
 				if (raid->GetLootType() == 3) // Looter / Raid Leader loot
@@ -1170,7 +1244,7 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 						{
 							if (raid->members[x].membername[0])
 							{
-								if (allowed_looters.find(raid->members[x].membername) != allowed_looters.end())
+								if (has_permission(raid->members[x].membername))
 								{
 									c->Message(Chat::Cyan, "Adding you to the looter list of this corpse. You are in a raid with another eligible member of the raid.");
 									AddLooter(c);
@@ -1188,7 +1262,7 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 						{
 							if (raid->members[x].membername[0])
 							{
-								if (allowed_looters.find(raid->members[x].membername) != allowed_looters.end())
+								if (has_permission(raid->members[x].membername))
 								{
 									c->Message(Chat::Cyan, "Adding you to the looter list of this corpse. You are in a raid and you're a group or raid leader.");
 									AddLooter(c);
@@ -1204,7 +1278,7 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 					{
 						if (raid->members[x].membername[0])
 						{
-							if (allowed_looters.find(raid->members[x].membername) != allowed_looters.end())
+							if (has_permission(raid->members[x].membername))
 							{
 								c->Message(Chat::Cyan, "Adding you to the looter list of this corpse. You are in a raid and you're the new raid leader.");
 								AddLooter(c);
@@ -1219,7 +1293,7 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 					{
 						if (raid->members[x].membername[0])
 						{
-							if (allowed_looters.find(raid->members[x].membername) != allowed_looters.end())
+							if (has_permission(raid->members[x].membername))
 							{
 								c->Message(Chat::Cyan, "Adding you to the looter list of this corpse. You are in a raid and the loot is set to free-for-all.");
 								AddLooter(c);
@@ -1234,7 +1308,7 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 		if (c->HasGroup()) {
 			for (int x = 0; x < MAX_GROUP_MEMBERS; x++) {
 				if (c->GetGroup()->membername[0]) {
-					if (allowed_looters.find(c->GetGroup()->membername[0]) != allowed_looters.end()) {
+					if (has_permission(c->GetGroup()->membername[0])) {
 						{
 							AddLooter(c);
 							break;
@@ -1244,12 +1318,12 @@ bool Corpse::CanPlayerLoot(std::string playername) {
 			}
 		}
 
-		if (allowed_looters.find(playername) != allowed_looters.end()) {
+		if (has_permission(playername)) {
 				return true;
 		}
 
 		/* If we have no looters, obviously client can loot */
-		if (allowed_looters.size() == 0) {
+		if (allowed_looters.empty() && (!bypass_lockout || lockout_removed_looters.empty())) {
 				return true;
 		}
 	}
@@ -1281,6 +1355,7 @@ void Corpse::DenyPlayerLoot(std::string character_name)
 	std::unordered_set<std::string>::iterator nameItr = allowed_looters.find(playername);
 	if (nameItr != allowed_looters.end())
 	{
+		lockout_removed_looters.emplace(playername);
 		allowed_looters.erase(nameItr);
 	}
 
@@ -1387,10 +1462,11 @@ void Corpse::MakeLootRequestPackets(Client* client, const EQApplicationPacket* a
 		Loot_Request_Type = 5;
 	}
 
-	if (Loot_Request_Type == 1) {
-		if (client->Admin() < AccountStatus::GMAdmin || !client->GetGM()) {
-			SendLootReqErrorPacket(client, 2);
-		}
+	if (Loot_Request_Type == 1 &&
+	    (client->Admin() < AccountStatus::GMAdmin || !client->GetGM() || IsLootLockoutDenied(client, false))) {
+		SendLootReqErrorPacket(client, 2);
+		client->QueuePacket(app);
+		return;
 	}
 
 	if(Loot_Request_Type >= 2 || (Loot_Request_Type == 1 && client->Admin() >= AccountStatus::GMAdmin && client->GetGM())) {
@@ -1414,7 +1490,7 @@ void Corpse::MakeLootRequestPackets(Client* client, const EQApplicationPacket* a
 				d->gold			= 0;
 				d->platinum		= 0;
 				Group *cgroup = client->GetGroup();
-				cgroup->SplitMoney(GetCopper(), GetSilver(), GetGold(), GetPlatinum(), client);
+				cgroup->SplitMoney(GetCopper(), GetSilver(), GetGold(), GetPlatinum(), client, false, this);
 				/* QS: Player_Log_Looting */
 				if (RuleB(QueryServ, PlayerLogLoot))
 				{
@@ -1607,6 +1683,16 @@ void Corpse::LootCorpseItem(Client* client, const EQApplicationPacket* app) {
 		return;
 	}
 
+	if (IsLootLockoutDenied(client, true)) {
+		SendEndLootErrorPacket(client);
+		if (contains_legacy_item) {
+			RemoveLegacyItemLooter(client->GetCleanName());
+		}
+		if (being_looted_by == client->GetID()) {
+			ResetLooter();
+		}
+		return;
+	}
 	if (IsPlayerCorpse() && !CanPlayerLoot(client->GetCleanName()) && !become_npc && (char_id != client->CharacterID() && client->Admin() < AccountStatus::GMLeadAdmin)) {
 		client->Message(Chat::Red, "Error: This is a player corpse and you don't own it.");
 		SendEndLootErrorPacket(client);
@@ -1889,14 +1975,8 @@ void Corpse::LootCorpseItem(Client* client, const EQApplicationPacket* app) {
 	safe_delete(inst);
 }
 
-void Corpse::EndLoot(Client* client, const EQApplicationPacket* app)
+void Corpse::CloseLootWindow(Client* client)
 {
-	if (!client)
-	{
-		Save();
-		return;
-	}
-
 	auto outapp = new EQApplicationPacket;
 	outapp->SetOpcode(OP_LootComplete);
 	outapp->size = 0;
@@ -1909,6 +1989,17 @@ void Corpse::EndLoot(Client* client, const EQApplicationPacket* app)
 	if (this->ContainsLegacyItem()) {
 		RemoveLegacyItemLooter(client->GetName());
 	}
+}
+
+void Corpse::EndLoot(Client* client, const EQApplicationPacket* app)
+{
+	if (!client)
+	{
+		Save();
+		return;
+	}
+
+	CloseLootWindow(client);
 	if (this->IsEmpty())
 	{
 		Delete();
@@ -2408,12 +2499,12 @@ void Corpse::ProcessLootLockouts(Client* give_exp_client, NPC* in_npc)
 					else
 					{
 						if (mclient && mclient->IsClient())
-							mclient->CastToClient()->Message(Chat::Yellow, "You were locked out of %s and receive no loot.", in_npc->GetCleanName());
+							mclient->CastToClient()->Message(Chat::Yellow, RuleB(Quarm, EnableRaidLootLockoutEnforcement) ? "You were locked out of %s and receive no loot." : "Your lockout for %s is recorded; enforcement is suspended.", in_npc->GetCleanName());
 						else
 						{
 							std::string message = "You were locked out of ";
 							message += in_npc->GetCleanName();
-							message += " and receive no loot.";
+							message += RuleB(Quarm, EnableRaidLootLockoutEnforcement) ? " and receive no loot." : "; enforcement is suspended.";
 
 
 							uint32 message_len = strlen(kg->membername[i]) + 1;
@@ -2510,12 +2601,12 @@ void Corpse::ProcessLootLockouts(Client* give_exp_client, NPC* in_npc)
 						else
 						{
 							if (mclient && mclient->IsClient())
-								mclient->CastToClient()->Message(Chat::Yellow, "You were locked out of %s and receive no loot.", in_npc->GetCleanName());
+								mclient->CastToClient()->Message(Chat::Yellow, RuleB(Quarm, EnableRaidLootLockoutEnforcement) ? "You were locked out of %s and receive no loot." : "Your lockout for %s is recorded; enforcement is suspended.", in_npc->GetCleanName());
 							else
 							{
 								std::string message = "You were locked out of ";
 								message += in_npc->GetCleanName();
-								message += " and receive no loot.";
+								message += RuleB(Quarm, EnableRaidLootLockoutEnforcement) ? " and receive no loot." : "; enforcement is suspended.";
 
 								uint32 message_len = strlen(kr->members[i].membername) + 1;
 								uint32 message_len2 = strlen(message.c_str()) + 1;
@@ -2589,7 +2680,7 @@ void Corpse::ProcessLootLockouts(Client* give_exp_client, NPC* in_npc)
 				}
 				else
 				{
-					give_exp_client->Message(Chat::Yellow, "You were locked out of %s and receive no standard loot.", in_npc->GetCleanName());
+					give_exp_client->Message(Chat::Yellow, RuleB(Quarm, EnableRaidLootLockoutEnforcement) ? "You were locked out of %s and receive no standard loot." : "Your lockout for %s is recorded; enforcement is suspended.", in_npc->GetCleanName());
 					DenyPlayerLoot(give_exp_client->GetCleanName());
 					records.erase(playerItr);
 
@@ -2660,7 +2751,7 @@ void Corpse::ProcessLootLockouts(Client* give_exp_client, NPC* in_npc)
 			std::string appendedCharName = record.second.character_name;
 			std::string message = "You were locked out of ";
 			message += in_npc->GetCleanName();
-			message += " and receive no loot.";
+			message += RuleB(Quarm, EnableRaidLootLockoutEnforcement) ? " and receive no loot." : "; enforcement is suspended.";
 
 			uint32 message_len = strlen(appendedCharName.c_str()) + 1;
 			uint32 message_len2 = strlen(message.c_str()) + 1;

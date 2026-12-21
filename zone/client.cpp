@@ -3150,7 +3150,7 @@ bool Client::SetGuildInstanceRespawnsEnabled(bool enabled) {
 		? "A ripple passes through your guild's thread of time. %s has asked the Timekeeper of Druzzil Ro to set its weave right. Beware! Time has returned to its natural pace, and those walking it have been drawn back to Tranquility."
 		: "A ripple passes through your guild's thread of time. %s has asked the Timekeeper of Druzzil Ro to meddle with its weave. Beware! Time now moves slowly within your Planar Thread, and those walking it have been drawn back to Tranquility.",
 		GetCleanName());
-	worldserver.SendChannelMessage("Druzzil_Ro", ChatChannel_Guild, GuildID(), 0, 100, announcement);
+	worldserver.SendEmoteMessage(nullptr, GuildID(), Chat::Guild, "Druzzil Ro tells the guild, '%s'", announcement);
 	return true;
 }
 

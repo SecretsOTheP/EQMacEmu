@@ -3,7 +3,9 @@
 #include "../../common/strings.h"
 
 #include <array>
+#include <charconv>
 #include <ctime>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -11,6 +13,8 @@ namespace {
 constexpr uint32 TimeControllerNPCTypeID = 223077;
 constexpr uint32 TimeBZoneID = 223;
 constexpr uint8 TimePhaseCount = 6;
+constexpr uint64 TimeTimerUnitSeconds = 100;
+using TimeTimers = std::array<uint64, 12>;
 
 const std::array<std::vector<const char *>, TimePhaseCount> TimeBosses = {{
 	{"Terlok of Earth", "Neimon of Air", "Rythor of the Undead", "Anar of Water", "Kazrok of Fire"},
@@ -41,18 +45,38 @@ uint8 TimeTimerIndex(uint8 phase, size_t boss_index)
 	return 11;
 }
 
-uint64 TimeDeadline(const std::vector<std::string> &timers, uint8 phase, size_t boss_index)
+bool ParseTimeTimers(const std::string &timer_data, uint64 now, TimeTimers &timers)
 {
-	const auto timer_index = TimeTimerIndex(phase, boss_index);
-	if (timer_index >= timers.size()) {
-		return 0;
+	if (timer_data.empty() || timer_data.back() == ';') {
+		return false;
 	}
-	return Strings::ToUnsignedBigInt(timers[timer_index]);
+	const auto fields = Strings::Split(timer_data, ';');
+	if (fields.size() != timers.size()) {
+		return false;
+	}
+	// Saved deadlines are in 100-second units; the formatter accepts int seconds.
+	const auto max_deadline = now + std::numeric_limits<int>::max();
+	for (size_t index = 0; index < fields.size(); ++index) {
+		const auto &field = fields[index];
+		const auto end = field.data() + field.size();
+		uint64 units = 0;
+		const auto parsed = std::from_chars(field.data(), end, units);
+		if (parsed.ec != std::errc{} || parsed.ptr != end || units > max_deadline / TimeTimerUnitSeconds) {
+			return false;
+		}
+		timers[index] = units * TimeTimerUnitSeconds;
+	}
+	return true;
+}
+
+uint64 TimeDeadline(const TimeTimers &timers, uint8 phase, size_t boss_index)
+{
+	return timers[TimeTimerIndex(phase, boss_index)];
 }
 
 bool TimeBossAvailable(
 	const std::vector<std::string> &kills,
-	const std::vector<std::string> &timers,
+	const TimeTimers &timers,
 	uint8 phase,
 	size_t boss_index,
 	uint64 now
@@ -65,7 +89,7 @@ bool TimeBossAvailable(
 		return true;
 	}
 	const auto deadline = TimeDeadline(timers, phase, boss_index);
-	return deadline == 0 || deadline <= now;
+	return deadline <= now;
 }
 
 std::string TimeRemaining(uint64 deadline, uint64 now)
@@ -78,7 +102,7 @@ std::string TimeRemaining(uint64 deadline, uint64 now)
 
 uint8 TimeCurrentPhase(
 	const std::vector<std::string> &kills,
-	const std::vector<std::string> &timers,
+	const TimeTimers &timers,
 	uint64 now
 )
 {
@@ -178,19 +202,20 @@ void command_timelockout(Client *c, const Seperator *sep)
 		}
 	}
 
-	if (kill_data.empty() || timer_data.empty()) {
+	if (kill_data.empty() && timer_data.empty()) {
 		c->Message(Chat::Red, "Your saved thread of time has faded and can no longer be restored.");
 		return;
 	}
 
 	const auto kills = Strings::Split(kill_data, ';');
-	const auto timers = Strings::Split(timer_data, ';');
-	if (kills.size() != TimePhaseCount || timers.size() != 12) {
+	TimeTimers timers{};
+	if (kills.size() != TimePhaseCount || kill_data.back() == ';' || !ParseTimeTimers(timer_data, now, timers)) {
 		c->Message(Chat::Red, "Your Plane of Time timeline is damaged. Please contact support.");
 		return;
 	}
 	for (uint8 phase = 1; phase <= TimePhaseCount; ++phase) {
-		if (kills[phase - 1].size() != TimeBosses[phase - 1].size()) {
+		const auto &phase_kills = kills[phase - 1];
+		if (phase_kills.size() != TimeBosses[phase - 1].size() || phase_kills.find_first_not_of("01") != std::string::npos) {
 			c->Message(Chat::Red, "Your Plane of Time timeline is damaged. Please contact support.");
 			return;
 		}

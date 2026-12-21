@@ -10,7 +10,7 @@
 
 class Discord {
 public:
-	static void SendWebhookMessage(const std::string& message, const std::string& webhook_url);
+	static bool SendWebhookMessage(const std::string& message, const std::string& webhook_url);
 	static std::string FormatDiscordMessage(uint16 category_id, const std::string& message);
 	static void SendPlayerEventMessage(const PlayerEvent::PlayerEventContainer &e, const std::string &webhook_url);
 	static bool ValidateWebhookUrl(const std::string& webhook_url);

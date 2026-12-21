@@ -2686,6 +2686,28 @@ void NPC::CreateCorpse(Mob* killer, int32 dmg_total, bool &corpse_bool)
 	{
 		corpse->ProcessLootLockouts(clientKiller, this);
 	}
+
+	// STAFF ONLY - DO NOT PUBLISH in player patch notes.
+	// Shell-guild audit: who took part in a raid boss kill inside a private guild instance.
+	if (zone && zone->GetGuildID() > 1 && zone->GetGuildID() != GUILD_NONE && IsRaidTarget()) {
+		std::vector<std::string> ids;
+		for (const auto& record : m_EngagedClientNames) {
+			if (record.second.character_id != 0) {
+				ids.push_back(std::to_string(record.second.character_id));
+			}
+		}
+		if (!ids.empty()) {
+			database.QueryDatabase(fmt::format(
+				"INSERT INTO guild_instance_boss_kills (guild_id, zone_id, npctype_id, killed_at, participants, host_members) "
+				"SELECT {0}, {1}, {2}, UNIX_TIMESTAMP(), COUNT(*), COALESCE(SUM(gm.guild_id = {0}), 0) "
+				"FROM guilds g JOIN character_data c ON g.id = {0} "
+				"JOIN account a ON a.id = c.account_id AND a.status < {3} "
+				"LEFT JOIN guild_members gm ON gm.char_id = c.id "
+				"WHERE c.id IN ({4}) HAVING COUNT(*) > 0",
+				zone->GetGuildID(), zone->GetZoneID(), GetNPCTypeID(),
+				RuleI(Quarm, MinStatusToZoneIntoAnyGuildZone), Strings::Join(ids, ",")));
+		}
+	}
 }
 
 void NPC::GiveExp(Client* give_exp_client, bool &xp)
@@ -2848,38 +2870,6 @@ void Mob::AddToHateList(Mob* other, int32 hate, int32 damage, bool bFrenzy, bool
 	if(other->GetSpecialAbility(SpecialAbility::BeingAggroImmunity))
 		return;
 
-	if (IsNPC() && other->IsClient() && zone && zone->GetGuildID() != GUILD_NONE && zone->GetGuildID() != 1)
-	{
-		if (CastToNPC()->loot_lockout_timer > 0)
-		{
-
-			auto lootLockoutItr = other->CastToClient()->loot_lockouts.find(npctype_id);
-			if (lootLockoutItr != other->CastToClient()->loot_lockouts.end())
-			{
-				if (lootLockoutItr->second.HasLockout(Timer::GetTimeSeconds()))
-				{
-					
-					int grace_period = RuleI(Quarm, LockoutGracePeriod);
-
-					// Get the remaining lockout time, same as showlootlockouts
-					int64_t current_time = Timer::GetTimeSeconds();
-					int64_t time_remaining = lootLockoutItr->second.expirydate - current_time;
-
-					// Figure out how long it's been since the lockout mob died
-					int64_t lockout_time_elapsed = CastToNPC()->loot_lockout_timer - time_remaining;
-					
-					// WORKAROUND: This HP check prevents a bug where you could be booted after a mob is already dead.
-					// This could happen if the mob is hit by a spell or arrow at almost the exact time it dies.
-					if(GetHP() > 0 && lockout_time_elapsed > grace_period)
-					{
-						other->CastToClient()->Message(Chat::Red, "You were locked out of %s. Sending you out.", GetCleanName() );
-						other->CastToClient()->BootFromGuildInstance(true);
-					}
-				}
-			}
-		}
-	}
-
 	if(GetSpecialAbility(SpecialAbility::TunnelVision)) {
 		int tv_mod = GetSpecialAbilityParam(SpecialAbility::TunnelVision, 0);
 
@@ -2952,13 +2942,6 @@ void Mob::AddToHateList(Mob* other, int32 hate, int32 damage, bool bFrenzy, bool
 				if (lootLockoutItr != petowner->CastToClient()->loot_lockouts.end())
 				{
 					memcpy(&record.lockout, &lootLockoutItr->second, sizeof(LootLockout));
-					// Same rule as the client check above: an NPC without a lockout timer never boots anyone,
-					// even if the owner still holds an old lockout for it in memory.
-					if (IsNPC() && CastToNPC()->loot_lockout_timer > 0 && zone && zone->GetGuildID() != GUILD_NONE && zone->GetGuildID() != 1 && lootLockoutItr->second.HasLockout(Timer::GetTimeSeconds()))
-					{
-						petowner->CastToClient()->Message(Chat::Red, "You were locked out of %s. Sending you out.", GetCleanName());
-						petowner->CastToClient()->BootFromGuildInstance(true);
-					}
 				}
 				m_EngagedClientNames.emplace(petowner->GetCleanName(), record);
 			}

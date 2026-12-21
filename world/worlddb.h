@@ -32,6 +32,9 @@ public:
 
 	void GetCharSelectInfo(uint32 account_id, CharacterSelect_Struct*, uint32 ClientVersion, uint8 &charcount, bool mule);
 	void ClearHardcoreCharacters(int AccID);
+	// True when the character leads a guild and must not be deleted. A player-initiated
+	// delete is recorded so the player sees why on their next zone-in.
+	bool IsGuildLeaderDeletionBlocked(const char* name, uint32 account_id, bool record_notice);
 	int MoveCharacterToBind(int CharID, uint8 bindnum = 0);
 
 	void GetLauncherList(std::vector<std::string> &result);

@@ -251,8 +251,40 @@ void WorldDatabase::ClearHardcoreCharacters(int AccID) {
 		"WHERE `account_id` = %i AND e_hardcore_death_time != 0 ORDER BY `name`", AccID);
 	auto results = database.QueryDatabase(cquery); int char_num = 0;
 	for (auto row = results.begin(); row != results.end(); ++row) {
+		// Only runs when Quarm:DeleteHCCharactersAfterDeath is on (off on Quarm, where a hardcore
+		// death resets the character instead). A guild leader is still never deleted here.
+		if (IsGuildLeaderDeletionBlocked(row[1], AccID, false)) {
+			continue;
+		}
 		database.DeleteCharacter(row[1]);
 	}
+}
+
+bool WorldDatabase::IsGuildLeaderDeletionBlocked(const char* name, uint32 account_id, bool record_notice)
+{
+	if (!name || !name[0]) {
+		return false;
+	}
+	auto results = QueryDatabase(fmt::format(
+		"SELECT c.id, g.id FROM character_data c JOIN guilds g ON g.leader = c.id AND g.id > 1 "
+		"WHERE c.name = '{}' AND c.account_id = {} LIMIT 1", Strings::Escape(name), account_id));
+	if (!results.Success()) {
+		LogError("Could not check guild leadership before deleting [{}]; deletion refused.", name);
+		return true;
+	}
+	if (results.RowCount() == 0) {
+		return false;
+	}
+	auto row = results.begin();
+	LogInfo("Refused to delete [{}]: character leads guild [{}].", name, row[1]);
+	if (record_notice) {
+		QueryDatabase(fmt::format(
+			"INSERT INTO guild_leader_delete_blocks (character_id, account_id, guild_id, blocked_at, notice_pending) "
+			"VALUES ({}, {}, {}, UNIX_TIMESTAMP(), 1) "
+			"ON DUPLICATE KEY UPDATE notice_pending = 1, blocked_at = VALUES(blocked_at)",
+			row[0], account_id, row[1]));
+	}
+	return true;
 }
 
 int WorldDatabase::MoveCharacterToBind(int CharID, uint8 bindnum) {

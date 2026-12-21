@@ -2365,7 +2365,15 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet& p)
 			break;
 		}
 		case ServerOP_SpawnPlayerCorpse: {
-			SpawnPlayerCorpse_Struct* s = (SpawnPlayerCorpse_Struct*)pack->pBuffer;
+			if (!is_zone_loaded || pack->size != sizeof(SpawnPlayerCorpse_Struct)) {
+				break;
+			}
+			auto* s = reinterpret_cast<SpawnPlayerCorpse_Struct*>(pack->pBuffer);
+			// A newly booted destination may have loaded the saved corpse already.
+			if (s->zone_id != zone->GetZoneID() || s->GuildID != zone->GetGuildID() ||
+			    entity_list.GetCorpseByDBID(s->player_corpse_id)) {
+				break;
+			}
 			Corpse* NewCorpse = database.LoadCharacterCorpse(s->player_corpse_id);
 
 			if (NewCorpse) {

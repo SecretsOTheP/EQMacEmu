@@ -3,6 +3,7 @@
 #include "../common/eq_packet.h"
 #include "../common/eq_stream_intf.h"
 #include "../common/misc.h"
+#include "../common/name_filter.h"
 #include "../common/rulesys.h"
 #include "../common/emu_opcodes.h"
 #include "../common/eq_packet_structs.h"
@@ -383,7 +384,7 @@ bool Client::HandleNameApprovalPacket(const EQApplicationPacket *app)
 	
 	bool is_valid = true;
 
-	if (!EQ::ValueWithin(length, 4, 15)) { /* Name must be between 4 and 15 characters long, packet forged if this is true */
+	if (!EQ::ValueWithin(length, 4, NameFilter::MaxCharacterNameLength)) { /* Name must be between 4 and 15 characters long, packet forged if this is true */
 		is_valid = false;
 	}
 	else if (islower(char_name[0])) { /* Name must begin with an upper-case letter, can be sent with some tricking of the client */
@@ -743,6 +744,12 @@ bool Client::HandleDeleteCharacterPacket(const EQApplicationPacket *app) {
 	uint32 is_hardcore = database.GetHardcoreStatus((char*)app->pBuffer);
 	if(char_acct_id == GetAccountID()) {
 		Log(Logs::Detail, Logs::WorldServer,"Delete character: %s",app->pBuffer);
+		if (database.IsGuildLeaderDeletionBlocked((char *)app->pBuffer, GetAccountID(), true)) {
+			// Guild leaders stay until a GM transfers leadership or disbands the guild.
+			// The player sees why on their next zone-in.
+			SendCharInfo();
+			return true;
+		}
 		if(level >= RuleI(Quarm, DeletedCharacterMarkLevel))
 		{
 			database.MarkCharacterDeleted((char *)app->pBuffer);

@@ -65,6 +65,7 @@
 #include "water_map.h"
 #include "worldserver.h"
 #include "zone.h"
+#include "raids.h"
 #include "../common/misc.h"
 #include "position.h"
 #include "mob_movement_manager.h"
@@ -398,6 +399,7 @@ void Client::CompleteConnect()
 	/* Sets GM Flag if needed & Sends Petition Queue */
 	UpdateAdmin(false);
 	SendAllPackets();
+	SendGuildCreationReviewNotices();
 	for (uint32 spellInt = 0; spellInt < MAX_PP_SPELLBOOK; spellInt++)
 	{
 		if (m_pp.spell_book[spellInt] < 3 || m_pp.spell_book[spellInt] > 50000) {
@@ -719,6 +721,16 @@ void Client::CompleteConnect()
 			return;
 		}
 		Log(Logs::Detail, Logs::Status, "[CLIENT] Kicking char from zone, not allowed here");
+		// A guest who camped in a Slow Down instance logs in after the guild
+		// restored normal respawns: send them to East Commonlands.
+		if (zone && zone->GetGuildID() > 1 && zone->GetGuildID() != GUILD_NONE &&
+			GuildID() != zone->GetGuildID() &&
+			Raid::IsGuildMembersOnlyInstance(zone->GetGuildID(), zone->GetZoneID())) {
+			Message(Chat::Red, "Druzzil Ro's voice echoes in your mind, sorrowful and concerned. 'This thread of time has returned to its natural pace, and you are not bound to it. I have sent you to safety.'");
+			DoZoneMove(ZoneID("ecommons"), GUILD_NONE, -164.0f, -1651.0f, 4.0f, 0.0f);
+			Disconnect();
+			return;
+		}
 		if (RuleB(Quarm, RestrictIksarsToKunark) && zone)
 		{
 			// Mules by their very nature require access to at least Luclin. Set that here.
@@ -5946,20 +5958,17 @@ void Client::Handle_OP_GroupUpdate(const EQApplicationPacket *app)
 	}
 }
 
-void Client::Handle_OP_GuildDelete(const EQApplicationPacket *app)
-{
-	Log(Logs::Detail, Logs::Guilds, "Received OP_GuildDelete");
+static constexpr char GuildOwnershipChangeNotice[] =
+	"Guild ownership changes require a Gamemaster. Please open a petition in Discord.";
 
-	if (!IsInAGuild() || !guild_mgr.IsGuildLeader(GuildID(), CharacterID()))
-		Message(Chat::White, "You are not a guild leader or not in a guild.");
-	else {
-		Log(Logs::Detail, Logs::Guilds, "Deleting guild %s (%d)", guild_mgr.GetGuildName(GuildID()), GuildID());
-		if (!guild_mgr.DeleteGuild(GuildID()))
-			Message(Chat::White, "Guild delete failed.");
-		else {
-			Message(Chat::White, "Guild successfully deleted.");
-		}
+void Client::Handle_OP_GuildDelete(const EQApplicationPacket*)
+{
+	Message(Chat::Red, "%s", GuildDisbandPetitionNotice);
+	if (!IsInAGuild() || !guild_mgr.IsGuildLeader(GuildID(), CharacterID())) {
+		Message(Chat::White, "Only your guild leader can disband the guild.");
+		return;
 	}
+	Message(Chat::White, "After opening your Discord petition, use #guilddisband confirm to queue the request.");
 }
 
 void Client::Handle_OP_GuildInvite(const EQApplicationPacket *app)
@@ -5975,6 +5984,8 @@ void Client::Handle_OP_GuildInvite(const EQApplicationPacket *app)
 
 	if (!IsInAGuild())
 		Message(Chat::White, "Error: You are not in a guild!");
+	else if (gc->officer == GUILD_LEADER)
+		Message(Chat::White, "%s", GuildOwnershipChangeNotice);
 	else if (gc->officer > GUILD_MAX_RANK)
 		Message(Chat::Red, "Invalid rank.");
 	else if (!worldserver.Connected())
@@ -5994,6 +6005,17 @@ void Client::Handle_OP_GuildInvite(const EQApplicationPacket *app)
 
 			//ok, figure out what they are trying to do.
 			if (client->GuildID() == GuildID()) {
+				// A delegated leader can manage officers, but only the owner can demote another leader.
+			if (client->GuildRank() == GUILD_LEADER && gc->officer < GUILD_LEADER &&
+				!guild_mgr.IsGuildLeader(GuildID(), client->CharacterID()) &&
+				!guild_mgr.IsGuildLeader(GuildID(), CharacterID())) {
+				Message(Chat::White, "Only the guild owner can demote another leader.");
+				return;
+			}
+			if (guild_mgr.IsGuildLeader(GuildID(), client->CharacterID()) && gc->officer != client->GuildRank()) {
+					Message(Chat::White, "%s", GuildOwnershipChangeNotice);
+					return;
+				}
 				//they are already in this guild, must be a promotion or demotion
 				if (gc->officer < client->GuildRank()) {
 					//demotion
@@ -6095,7 +6117,14 @@ void Client::Handle_OP_GuildInviteAccept(const EQApplicationPacket *app)
 	}
 
 	GuildInviteAccept_Struct* gj = (GuildInviteAccept_Struct*)app->pBuffer;
-
+	if (gj->response == GUILD_LEADER) {
+		Message(Chat::White, "%s", GuildOwnershipChangeNotice);
+		return;
+	}
+	if (gj->response > GUILD_MAX_RANK) {
+		Message(Chat::Red, "Invalid rank.");
+		return;
+	}
 
 	if (gj->response == 5 || gj->response == 4) {
 		//dont care if the check fails (since we dont know the rank), just want to clear the entry.
@@ -6106,7 +6135,11 @@ void Client::Handle_OP_GuildInviteAccept(const EQApplicationPacket *app)
 		return;
 	}
 
-	//uint32 tmpeq = gj->guildeqid;
+	if (IsInAGuild() && guild_mgr.IsGuildLeader(GuildID(), CharacterID())) {
+		Message(Chat::White, "%s", GuildOwnershipChangeNotice);
+		return;
+	}
+
 	if (IsInAGuild() && gj->response == GuildRank())
 		Message(Chat::White, "Error: You're already in a guild!");
 	else if (!worldserver.Connected())
@@ -6155,47 +6188,9 @@ void Client::Handle_OP_GuildInviteAccept(const EQApplicationPacket *app)
 	}
 }
 
-void Client::Handle_OP_GuildLeader(const EQApplicationPacket *app)
+void Client::Handle_OP_GuildLeader(const EQApplicationPacket*)
 {
-	Log(Logs::Detail, Logs::Guilds, "Received OP_GuildLeader");
-
-	if (app->size < 2) {
-		Log(Logs::Detail, Logs::Guilds, "Invalid length %d on OP_GuildLeader", app->size);
-		return;
-	}
-
-	app->pBuffer[app->size - 1] = 0;
-	GuildMakeLeader* gml = (GuildMakeLeader*)app->pBuffer;
-	if (!IsInAGuild())
-		Message(Chat::White, "Error: You arent in a guild!");
-	else if (GuildRank() != GUILD_LEADER)
-		Message(Chat::White, "Error: You arent the guild leader!");
-	else if (!worldserver.Connected())
-		Message(Chat::White, "Error: World server disconnected");
-	else {
-
-		//NOTE: we could do cross-zone lookups here...
-		char target[64];
-		strcpy(target, gml->name);
-
-		Client* newleader = entity_list.GetClientByName(target);
-		if (newleader) {
-
-			Log(Logs::Detail, Logs::Guilds, "Transfering leadership of %s (%d) to %s (%d)",
-				guild_mgr.GetGuildName(GuildID()), GuildID(),
-				newleader->GetName(), newleader->CharacterID());
-
-			if (guild_mgr.SetGuildLeader(GuildID(), newleader->CharacterID())){
-				Message(Chat::White, "Successfully Transfered Leadership to %s.", target);
-				newleader->Message(Chat::Yellow, "%s has transfered the guild leadership into your hands.", GetName());
-			}
-			else
-				Message(Chat::White, "Could not change leadership at this time.");
-		}
-		else
-			Message(Chat::White, "Failed to change leader, could not find target.");
-	}
-	return;
+	Message(Chat::White, "%s", GuildOwnershipChangeNotice);
 }
 
 void Client::Handle_OP_GuildPeace(const EQApplicationPacket *app)
@@ -6273,6 +6268,12 @@ void Client::Handle_OP_GuildRemove(const EQApplicationPacket *app)
 
 			Log(Logs::Detail, Logs::Guilds, "Removing remote/offline %s (%d) into guild %s (%d)",
 				gci.char_name.c_str(), gci.char_id, guild_mgr.GetGuildName(GuildID()), GuildID());
+		}
+
+		// The leader cannot leave or be removed; leadership changes go through a GM petition.
+		if (guild_mgr.IsGuildLeader(GuildID(), char_id)) {
+			Message(Chat::White, "The guild leader cannot leave the guild. Petition a GM to transfer leadership or disband the guild.");
+			return;
 		}
 
 		uint32 guid = remover->GuildID();

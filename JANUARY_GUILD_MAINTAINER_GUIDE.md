@@ -1,0 +1,86 @@
+# Project Quarm January — maintainer quick reference
+
+Audience: maintainers and reviewers working on Project Quarm. The server owner decides policy. Values below describe the January change set; review them against the current branch.
+
+## Start here
+
+- Server rules and guild lifecycle: `common/guild_base.cpp`; public interfaces: `common/guild_base.h`.
+- GM guild commands and help: `zone/gm_commands/guild.cpp`; player creation and review commands: `zone/gm_commands/guild_self_service.cpp`.
+- Admission and raid checks: `zone/raids.h`, `zone/raids.cpp`, `zone/zoning.cpp`, `zone/doors.cpp`, `zone/client_packet.cpp`.
+- Daily schedule: `world/guild_activity_schedule.h` and the activity block in `world/main.cpp`.
+- Staff notification formatting and delivery queue: `common/discord/discord_manager.cpp`. UCS calls the existing Discord queue.
+- SQL migrations: `utils/sql/git/required/`. Quests are maintained in the adjacent Quests repository.
+
+## Policy values and exactly where to edit
+
+| Policy | Current value | Source and related text |
+|---|---|---|
+| Guild ID cap | `Guild:MaxGuilds = 300` in January | Existing DB rule; allocator `BaseGuildManager::_GetFreeGuildID`. Ordinary IDs are 2–299. ID 1 is reserved. No hardcoded cap change needed. |
+| Capacity alert | 25 or fewer real available IDs; report changed count only | `GuildSlotWarningThreshold`, `QueueGuildSlotWarning`, `CheckGuildCapacity` in guild_base.cpp; `SendGuildSlotWarnings` in discord_manager.cpp. |
+| Abandonment | Off by default; GM opt-in for a specific guild | `guilds.abandonment_started_at` default 0; `StaffSetGuildAbandonment`, `CheckGuildAbandonment`, `GetGuildAbandonmentNotice`. |
+| Armed timer | 120-day warning period, delete at day 121 | `GuildAbandonmentDeleteDays`, `GuildAbandonmentWarningDays`; stage list 100/105/110/115/116/117/118/119/120. Staff alerts at 100/115 in the warning insert; update Discord wording when changing days. |
+| Slot reuse | 1 hour | `GuildIdReuseDelay`; allocator and cleanup. |
+| Raid leader unlock | 46 | `Raid::GuildInstanceLeaderMinLevel` in raids.h; unlock notification and related player-facing text. |
+| Admission player level | 46 | `Raid::GuildInstancePlayerMinLevel` in raids.h, entry and engage checks. |
+| Activity threshold | 6 distinct forum accounts | `GuildActivityMinAccounts` in guild_base.cpp; update the fixed numbers in raid denial text and monthly Discord formatting/count labels if changed. |
+| Activity level | 46 | `GuildActivityMinLevel`; separate from admission/unlock constants, update wording accordingly. |
+| Time played | 120 minutes | `GuildActivityMinMinutes`; snapshot `character_data.time_played` measured in minutes. |
+| Activity window | 7 days | `GuildActivityWindowDays`; affects snapshots, event-query range, settings retention check and continuity oldest-history cutoff. Update denial and monthly message. |
+| Qualifying gameplay | Event IDs 3,4,12,14,22,30,33,45,46 | `GuildActivityEventTypes`; keep required log list/count in sync and include zoning ID 2 as heartbeat only. IDs map to `common/events/player_events.h`. |
+| Two sittings | At least 20 hours between first and last qualifying gameplay event | `GuildActivityEventMinSpreadHours`; `CheckGuildActivity` HAVING expression. |
+| Staff shell audit | 30 days, at least 3 kills, under 90% host members | `GuildShellWindowDays`, `GuildShellMinKills`, `GuildShellMinMemberPercent` and Discord monthly summary. Staff flag only; does not control access. Audit classification is `raid_target` only. |
+| Daily check | 6 AM Central with DST; hourly retry on failure | `GuildActivitySchedule::ToCentral`, `ShouldAttempt`, `MarkSuccessful` and world activity block. |
+| Activity launch grace | 14 days | `2026_12_18_Guild_Activity_Gate.sql` uses one-time floor marker. Keep abandonment opt-in separate. |
+| Raid instance mode | Restore/Slow Down; Timekeeper cooldown absent | `Quarm:EnableGuildInstanceRespawnControl`, `Quarm:InstanceMinimumSpawnTime`, `guild_instance_respawns:{id}`; Quests `potranquility/Timekeeper_of_Druzzil_Ro.lua`; zone spawn/admission helpers. |
+| Public Time trial min | 7 | Quests `potimea/player.lua`, `PUBLIC_MIN_TRIAL_RAIDERS`. |
+| PoAir rainbow | 600 s recluse cooldown; 3600 s raid/group key authorization | Quests `poair/player.lua`, `RAINBOW_RECLUSE_COOLDOWN_SECONDS`, `RAINBOW_AUTHORIZATION_SECONDS`. |
+
+## How the important paths fit together
+
+**Guild creation:** requests reserve an ID before staff approval. Review commands operate on request ID and guild ID; `pending_guild_id` is unique. Forum links, not raw character count, enforce the account policy. The allocator also excludes pending reservations, recently disbanded IDs, forced guild assignments and residual instance state.
+
+**Abandonment:** `#guild abandonment <guild ID> on|off|status` is GM administrator-only, including a database permission check. On starts the clock now; repeated on does not reset it. Effective clock is the later of activation and the canonical leader's last login (or orphan first-seen). Off clears warnings. The deletion path rechecks under the lifecycle lock. Existing and newly created guilds default off, Guild 1 and server-assigned guilds are protected. The inactivity timer defaults to off and starts when enabled by staff.
+
+**Activity:** a single qualifying character on each of six distinct forum accounts must satisfy level and seven-day playtime. XP/AA/level progress alone qualifies; otherwise gameplay must satisfy the approved spread. Existing event logs are read using `event_created_at (event_type_id,created_at)`. Zoning provides continuity only. The required-log guard and heartbeat return before changing eligibility if data is insufficient. World queues one staff alert per outage and UCS delivers it; success clears the outage latch. Status lives in `guild_activity_status`; daily baseline lives in `character_activity_daily`. There are no new per-combat/chat/zone action writes.
+
+**Instance and loot:** access is checked through the normal book/door, zone, login and engage paths. In normal private instances a loot-locked character can help and cannot receive the relevant loot/coin. Plane of Time uses saved timelines; a helper keeps their original timeline and is ineligible for loot in an outside active copy. Mode and lockout behavior live in zone code and Quests. See the broader developer notes if adjusting those systems.
+
+## GM emergency feature switches
+
+Each requires GM administrator status 100 or higher, supports only `on` or `off`, writes the saved rule in every configured ruleset and uses the existing world/global rule reload.
+
+| Command | Purpose | Rule |
+|---|---|---|
+| `#lootlock on\|off` | Suspend or restore raid NPC and Plane of Time helper loot/coin lockout enforcement. Ordinary loot permissions, item lockouts and timeline bindings still apply. Lockouts continue to be recorded so enforcement can resume. | `Quarm:EnableRaidLootLockoutEnforcement` |
+| `#guild activity on\|off` | Suspend or restore the minimum guild activity restriction on private instance entry/engagement and the in-zone grace check. The daily calculation continues so the gate can resume using current eligibility. | `Quarm:EnableGuildActivityGate` |
+| `#guild auto on\|off` | Suspend or restore automatic warnings and disbands for GM-armed guild inactivity timers. Existing timer timestamps are retained; an expired armed timer can disband when auto is restored. | `Quarm:EnableGuildAutomaticAbandonment` |
+
+All three default on. Existing guild abandonment remains opt-in per guild. `#guild abandonment <id> off` cancels an individual timer.
+
+## Common edit recipes
+
+1. **Change inactivity to N days:** update delete day to N+1, shift warning stages as requested, and update staff-notice stage conditions plus both Discord labels. Leave default-off and activation/recheck logic in place.
+2. **Change the minimum guild activity:** edit the constants in guild_base.cpp. Search all callers and presentation strings for the old numerical values, especially raids.cpp and discord_manager.cpp. Do not change admission level by accident.
+3. **Change the activity event list:** update qualifying IDs, required settings list and its count as a unit. Zoning ID 2 stays required solely for continuity unless the heartbeat policy is changed. Existing event logging and retention settings are external.
+4. **Change capacity warning threshold:** edit `GuildSlotWarningThreshold`. The allocator already calculates real availability, so avoid replacing it with a count of guild rows or the highest guild ID.
+5. **Change a message only:** change the formatter at its source. Check both live player message and login warning if the same policy appears in both. No migration is needed for wording.
+6. **Change a runtime rule:** use its existing rule name and rule_values/ruleset mechanism when available. Avoid introducing an additional constant with the same purpose.
+
+Useful source-only searches from Server root:
+
+```sh
+git grep -n -E 'GuildActivity(Min|Window|Event|RequiredLog)|GuildShell|GuildAbandonment|GuildSlotWarning'
+git grep -n -E 'GuildInstance(Player|Leader)MinLevel|CanEnterGuildInstance|CanUseGuildInstanceOnLogin'
+git grep -n -E 'guild_activity_skip|guild_activity_report|guild_capacity_last_reported|abandonment_started_at'
+git diff --check
+```
+
+## Review without starting a realm
+
+For a routine requested adjustment, read the governing function, make the small change in place, verify all dependent references and messages with source search, and inspect the diff. A compile or existing CI can give additional assurance when available. Maintainers do not need to set up a local database, run a realm, log into a client, replay the full QA checklist, or redeploy simply to review or make a routine policy change. Document what was verified and let the owner decide whether behavior-changing changes warrant an additional smoke check. Do not describe source-only review as runtime verification.
+
+Keep lifecycle transactions/locks and the deletion/evacuation path intact for parameter edits. If changing database schema, guild-ID accounting, timeline/loot semantics, or transaction behavior, identify the consequence in the PR description so review can focus on that logic.
+
+## Required migrations
+
+Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. Apply the activity migration on release day to initialize the 14-day activity grace period.

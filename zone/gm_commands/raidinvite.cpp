@@ -56,17 +56,7 @@ void command_raidinvite(Client *c, const Seperator *sep)
 	}
 
 	if (!c->IsInAGuild()) {
-		c->Message(Chat::Red, "You must be in a guild with raiding enabled to use this command.");
-		return;
-	}
-
-	if (!guild_mgr.IsGuildRaidEnabled(c->GuildID())) {
-		c->Message(Chat::Red, "You must be in a guild with raiding enabled to use this command.");
-		return;
-	}
-
-	if (c->GuildRank() < GUILD_OFFICER) {
-		c->Message(Chat::Red, "You must be an officer or leader of your guild to use this command.");
+		c->Message(Chat::Red, "You must belong to a guild to use this command.");
 		return;
 	}
 

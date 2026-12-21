@@ -20,6 +20,7 @@
 
 #define PLATFORM_WORLD 1
 
+#include <ctime>
 #include "../common/global_define.h"
 
 #include <iostream>
@@ -70,6 +71,8 @@
 
 #include "../common/patches/patches.h"
 #include "zoneserver.h"
+#include <set>
+#include <vector>
 #include "login_server.h"
 #include "login_server_list.h"
 #include "world_config.h"
@@ -87,6 +90,7 @@
 #include "../common/zone_store.h"
 #include "../common/quake_timing.h"
 #include "world_event_scheduler.h"
+#include "guild_activity_schedule.h"
 #include "world_shutdown.h"
 #include "../common/path_manager.h"
 #include "../common/events/player_event_logs.h"
@@ -464,6 +468,13 @@ int main(int argc, char** argv) {
 	EQStreamInterface *eqsi;
 
 	Timer player_event_process_timer(1000);
+	Timer guild_request_expiry_timer(60000);
+	guild_request_expiry_timer.Trigger();
+	Timer guild_leader_check_timer(60 * 60 * 1000);
+	guild_leader_check_timer.Trigger();
+	Timer guild_activity_check_timer(1000);
+	guild_activity_check_timer.Trigger();
+	GuildActivitySchedule guild_activity_schedule;
 	player_event_logs.SetDatabase(&database)->Init();
 
 	auto loop_fn = [&](EQ::Timer* t) {
@@ -534,6 +545,80 @@ int main(int argc, char** argv) {
 
 		client_list.Process();
 		
+		if (guild_request_expiry_timer.Check()) {
+			guild_mgr.ExpirePendingGuildRequests();
+			// Free the IDs of deleted guilds once their instances have shut down.
+			std::set<uint32> running_guild_ids;
+			for (const auto& zs : zoneserver_list.getZoneServerList()) {
+				if (zs && zs->GetZoneID() != 0) {
+					running_guild_ids.insert(zs->GetZoneGuildID());
+				}
+			}
+			if (!guild_mgr.SweepDeletedGuildState(running_guild_ids)) {
+				LogError("Could not clear leftover state for deleted guilds.");
+			}
+		}
+
+		if (guild_leader_check_timer.Check()) {
+			if (!guild_mgr.CheckGuildCapacity()) {
+				LogError("Could not check available guild IDs.");
+			}
+			if (!guild_mgr.CheckGuildLeaders()) {
+				LogError("Could not run the guild leader check.");
+			}
+			std::vector<BaseGuildManager::GuildAbandonmentBroadcast> broadcasts;
+			if (!guild_mgr.CheckGuildAbandonment(broadcasts)) {
+				LogError("Could not run the guild abandonment check.");
+			}
+			for (const auto& b : broadcasts) {
+				zoneserver_list.SendEmoteMessage(nullptr, b.guild_id, AccountStatus::Player, Chat::Red, "%s", b.message.c_str());
+			}
+		}
+
+		// The activity gate follows Central civil time, independent of the world process timezone.
+		if (guild_activity_check_timer.Check()) {
+			const auto now = std::chrono::system_clock::now();
+			if (guild_activity_schedule.ShouldAttempt(now)) {
+				std::vector<BaseGuildManager::GuildAbandonmentBroadcast> broadcasts;
+				std::string skip_reason;
+				const std::chrono::year_month_day central_date{GuildActivitySchedule::ToCentral(now).day};
+				const auto month = fmt::format("{:04}-{:02}", static_cast<int>(central_date.year()),
+					static_cast<unsigned>(central_date.month()));
+				const auto skipped_day = fmt::format("guild_activity_skipped_day:{}-{:02}", month,
+					static_cast<unsigned>(central_date.day()));
+				if (guild_mgr.CheckGuildActivity(broadcasts, &skip_reason)) {
+					// Clear the outage latch on success. Any queued staff notice is independent,
+					// so an unsent alert survives recovery until the Discord worker delivers it.
+					if (!database.QueryDatabase("DELETE FROM data_buckets WHERE `key` IN "
+						"('guild_activity_skip_alerted', 'guild_activity_report_due')").Success() ||
+						!database.QueryDatabase(fmt::format(
+							"INSERT INTO data_buckets (`key`, `value`, expires) VALUES ('guild_activity_report_due', '{}', 0)",
+							month)).Success()) {
+						LogError("Could not queue the monthly guild activity report; will retry in one hour.");
+					} else {
+						guild_activity_schedule.MarkSuccessful(now);
+					}
+				} else {
+					// One durable staff notice per outage, and one marker per skipped Central day.
+					if (!database.QueryDatabase(fmt::format(
+						"INSERT INTO data_buckets (`key`, `value`, expires) "
+						"SELECT 'guild_activity_skip_alerted', '1', 0 WHERE NOT EXISTS "
+						"(SELECT 1 FROM data_buckets WHERE `key` = 'guild_activity_skip_alerted') "
+						"UNION ALL SELECT 'guild_activity_skip_notice', '{}', 0 WHERE NOT EXISTS "
+						"(SELECT 1 FROM data_buckets WHERE `key` = 'guild_activity_skip_alerted') "
+						"UNION ALL SELECT '{}', '1', UNIX_TIMESTAMP() + 90 * 86400 WHERE NOT EXISTS "
+						"(SELECT 1 FROM data_buckets WHERE `key` = '{}')",
+						Strings::Escape(skip_reason), skipped_day, skipped_day)).Success()) {
+						LogError("Could not record the skipped guild activity check.");
+					}
+					LogError("Could not run the guild activity check; will retry in one hour.");
+				}
+				for (const auto& b : broadcasts) {
+					zoneserver_list.SendEmoteMessage(nullptr, b.guild_id, AccountStatus::Player, Chat::Red, "%s", b.message.c_str());
+				}
+			}
+		}
+
 		if (player_event_process_timer.Check()) {
 			player_event_logs.Process();
 		}

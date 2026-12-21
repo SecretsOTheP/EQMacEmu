@@ -19,13 +19,348 @@
 #include "global_define.h"
 #include "guild_base.h"
 #include "database.h"
+#include "name_filter.h"
 #include "rulesys.h"
 
 //#include "misc_functions.h"
 #include "strings.h"
+#include "guild_lifecycle_lock.h"
+#include <algorithm>
+#include <ctime>
+#include <array>
 #include <cstdlib>
+#include <set>
 #include <cstring>
 #include "eq_packet_structs.h"
+#include "emu_constants.h"
+
+namespace {
+constexpr int GuildSelfServiceCooldown = 7 * 24 * 60 * 60;
+constexpr int GuildCreationRejectionCooldown = 24 * 60 * 60;
+constexpr uint32 GuildSlotWarningThreshold = 25;
+
+bool QueueGuildSlotWarning(Database& database, uint32 available_slots)
+{
+	constexpr const char* key = "guild_capacity_last_reported";
+	auto last = database.QueryDatabase(fmt::format(
+		"SELECT value FROM data_buckets WHERE `key` = '{}' LIMIT 1", key), false);
+	if (!last.Success()) {
+		return false;
+	}
+	if (available_slots > GuildSlotWarningThreshold) {
+		return last.RowCount() == 0 || database.QueryDatabase(fmt::format(
+			"DELETE FROM data_buckets WHERE `key` = '{}'", key), false).Success();
+	}
+	if (last.RowCount() != 0 && (*last.begin())[0] &&
+		Strings::ToUnsignedInt((*last.begin())[0]) == available_slots) {
+		return true;
+	}
+	return database.QueryDatabase(fmt::format(
+		"INSERT INTO guild_slot_warnings (available_slots) VALUES ({})", available_slots), false).Success() &&
+		database.QueryDatabase(fmt::format("DELETE FROM data_buckets WHERE `key` = '{}'", key), false).Success() &&
+		database.QueryDatabase(fmt::format(
+			"INSERT INTO data_buckets (`key`, value, expires) VALUES ('{}', '{}', 0)", key, available_slots), false).Success();
+}
+
+// Quarm provisions forum_name on linked game accounts. Use the numeric ID
+// only when one side lacks a name, so older account rows can still match.
+std::string ForumLinkCondition(const char* alias, int forum_id, const std::string& escaped_name)
+{
+	return fmt::format(
+		"((NULLIF('{2}', '') IS NOT NULL AND LOWER(TRIM({0}.forum_name)) = '{2}') OR "
+		"({1} > 0 AND {0}.forum_id = {1} AND ('{2}' = '' OR TRIM({0}.forum_name) = '')))",
+		alias, forum_id, escaped_name);
+}
+
+class GuildChangeTransaction {
+public:
+	explicit GuildChangeTransaction(Database& database) : database(database), lock(database)
+	{
+		active = lock && database.QueryDatabase(std::string("START TRANSACTION"), false).Success();
+	}
+
+	~GuildChangeTransaction()
+	{
+		if (active) {
+			database.QueryDatabase(std::string("ROLLBACK"), false);
+		}
+	}
+
+	explicit operator bool() const { return active; }
+
+	bool Commit()
+	{
+		if (!active || !database.QueryDatabase(std::string("COMMIT"), false).Success()) {
+			return false;
+		}
+		active = false;
+		return true;
+	}
+
+private:
+	Database& database;
+	GuildLifecycleLock lock;
+	bool active = false;
+};
+
+// Accounts on the same forum identity, using the same rules as ForumLinkCondition.
+std::string LinkedAccountsCondition(const char* left, const char* right)
+{
+	return fmt::format(
+		"({0}.id = {1}.id OR "
+		"(NULLIF(TRIM({0}.forum_name), '') IS NOT NULL AND LOWER(TRIM({1}.forum_name)) = LOWER(TRIM({0}.forum_name))) OR "
+		"({0}.forum_id > 0 AND {1}.forum_id = {0}.forum_id AND (TRIM({0}.forum_name) = '' OR TRIM({1}.forum_name) = '')))",
+		left, right);
+}
+
+bool CheckGuildDisbandAssignment(Database& database, uint32 guild_id, std::string& message)
+{
+	auto forced = database.QueryDatabase(fmt::format(
+		"SELECT COUNT(*) FROM account WHERE force_guild_id = {}", guild_id), false);
+	if (!forced.Success() || forced.RowCount() != 1) {
+		return false;
+	}
+	if (Strings::ToUnsignedInt((*forced.begin())[0]) != 0) {
+		message = fmt::format("Guild {} is server-assigned to {} account(s). Clear account.force_guild_id first.",
+			guild_id, (*forced.begin())[0]);
+		return false;
+	}
+	return true;
+}
+
+bool StaffReviewerIsAdmin(Database& database, uint32 character_id, uint32 account_id)
+{
+	auto reviewer = database.QueryDatabase(fmt::format(
+		"SELECT 1 FROM account a JOIN character_data c ON c.account_id = a.id "
+		"WHERE a.id = {} AND c.id = {} AND a.status >= {} AND c.is_deleted = 0",
+		account_id, character_id, static_cast<int>(AccountStatus::GMAdmin)), false);
+	return reviewer.Success() && reviewer.RowCount() == 1;
+}
+
+// A deleted guild's ID is reused. Move its corpses and saved characters out of its
+// instances (same zone and position, open world) and drop every per-ID record, so a
+// new guild that receives the ID starts clean. Safe to run more than once.
+// Keep this list in step with quest scripts that key data on the zone guild ID.
+bool PurgeGuildIdState(Database& database, uint32 guild_id)
+{
+	if (guild_id <= 1 || guild_id == GUILD_NONE) {
+		return false;
+	}
+	const auto query = [&database](const std::string& sql) { return database.QueryDatabase(sql, false).Success(); };
+	return
+		query(fmt::format("UPDATE character_corpses SET zone_guild_id = {} WHERE zone_guild_id = {}", GUILD_NONE, guild_id)) &&
+		query(fmt::format("UPDATE character_data SET e_zone_guild_id = {} WHERE e_zone_guild_id = {}", GUILD_NONE, guild_id)) &&
+		query(fmt::format("DELETE FROM respawn_times WHERE guild_id = {}", guild_id)) &&
+		query(fmt::format(
+			"DELETE FROM data_buckets WHERE `key` IN ('guild_instance_respawns:{0}', 'poair-trash-reset-{0}', "
+			"'poair-castellan-progress-{0}', 'bertox-recovery-v1-{0}', 'rathe-recovery-v1-{0}', "
+			"'fennin-recovery-v1-{0}', 'rallos-recovery-v3-{0}', 'coirnav-recovery-v1-{0}', "
+			"'coirnav-trace-{0}', 'coirnav-last-fault-{0}') "
+			"OR `key` LIKE 'poair-ring-v1-%-{0}' OR `key` LIKE 'poair-ring-v1-%-{0}-trash'", guild_id)) &&
+		// Invalidate character bindings before removing their authoritative timeline owner.
+		query(fmt::format(
+			"DELETE binding_rows FROM quest_globals binding_rows "
+			"JOIN quest_globals binding ON binding.charid = binding_rows.charid AND binding.npcid = 0 "
+			"AND binding.zoneid = 0 AND binding.name = 'time_instance' "
+			"JOIN quest_globals owner ON owner.charid = 0 AND owner.npcid = 223077 AND owner.zoneid = 223 "
+			"AND owner.name = CONCAT('time_guild_', binding.value) AND owner.value = '{0}' "
+			"WHERE binding_rows.charid > 0 AND binding_rows.npcid = 0 AND binding_rows.zoneid = 0 "
+			"AND binding_rows.name IN ('time_instance', 'time_instance_guild', 'time_instance_generation')", guild_id)) &&
+		query(fmt::format(
+			"DELETE state_rows FROM quest_globals state_rows "
+			"JOIN quest_globals owner ON owner.charid = 0 AND owner.npcid = 223077 AND owner.zoneid = 223 "
+			"AND owner.name LIKE 'time!_guild!_%' ESCAPE '!' AND owner.value = '{0}' "
+			"WHERE state_rows.charid = 0 AND state_rows.npcid = 223077 AND state_rows.zoneid = 223 "
+			"AND state_rows.name IN (owner.name, CONCAT('time_kills_', SUBSTRING(owner.name, 12)), "
+			"CONCAT('time_timers_', SUBSTRING(owner.name, 12)), CONCAT('time_generation_', SUBSTRING(owner.name, 12)), "
+			"CONCAT('time_expires_', SUBSTRING(owner.name, 12)), CONCAT('time_cycle_', SUBSTRING(owner.name, 12)), "
+			"CONCAT('time_p1_lockout_', SUBSTRING(owner.name, 12)), CONCAT('time_p3_checkpoint_', SUBSTRING(owner.name, 12)))", guild_id)) &&
+		query(fmt::format(
+			"DELETE FROM quest_globals WHERE name IN ('time_quarm_helper_{0}', 'keeper{0}')", guild_id)) &&
+		// Pending "you lead this guild" notices would otherwise show the next guild's name.
+		query(fmt::format("DELETE FROM guild_leader_delete_blocks WHERE guild_id = {}", guild_id)) &&
+		// A reused ID must earn its own activity status and kill history.
+		query(fmt::format("DELETE FROM guild_activity_status WHERE guild_id = {}", guild_id)) &&
+		query(fmt::format("DELETE FROM guild_instance_boss_kills WHERE guild_id = {}", guild_id));
+}
+
+// These tables may be MyISAM. Wait until guild deletion has committed and
+// its instances have stopped before touching their remaining state.
+bool PurgeRetiredGuildNonTransactionalState(Database& database, uint32 guild_id)
+{
+	return database.QueryDatabase(fmt::format(
+		"DELETE FROM spawn_condition_values WHERE instance_id = {}", guild_id), false).Success() &&
+		database.QueryDatabase(fmt::format(
+			"UPDATE character_corpses_backup SET zone_guild_id = {} WHERE zone_guild_id = {}",
+			GUILD_NONE, guild_id), false).Success();
+}
+
+// Seconds (one hour) a deleted guild's ID stays out of the pool, so an instance zone that is still
+// shutting down cannot write corpses or timers into a new guild that reuses the ID.
+constexpr int GuildIdReuseDelay = 60 * 60;
+
+constexpr uint32 GuildAbandonmentDay = 24 * 60 * 60;
+constexpr uint32 GuildAbandonmentDeleteDays = 121;
+constexpr std::array<uint32, 9> GuildAbandonmentWarningDays = {100, 105, 110, 115, 116, 117, 118, 119, 120};
+
+// Small-guild activity gate (owner decision 2026-12-17). A guild's private instances stay open
+// while at least GuildActivityMinAccounts separate forum accounts each have a guild character
+// at level GuildActivityMinLevel+ that, inside the last GuildActivityWindowDays, played at least
+// GuildActivityMinMinutes (character_data.time_played is minutes) AND progressed or demonstrated
+// activity through existing player event logs. Idle logins do not count.
+constexpr uint32 GuildActivityMinAccounts = 6;
+constexpr uint32 GuildActivityMinLevel = 46;
+constexpr uint32 GuildActivityMinMinutes = 120;
+constexpr uint32 GuildActivityWindowDays = 7;
+// Gameplay event types (owner 2026-12-18): AA gain/purchase, level gain, NPC loot, handin, rez,
+// combine success, named/raid kills. Qualifying gameplay events at least 20 hours apart (two sittings on different days).
+constexpr const char* GuildActivityEventTypes = "3,4,12,14,22,30,33,45,46";
+// Zoning is required only as a continuity heartbeat.
+constexpr const char* GuildActivityRequiredLogTypes = "2,3,4,12,14,22,30,33,45,46";
+constexpr uint32 GuildActivityRequiredLogTypeCount = 10;
+constexpr uint32 GuildActivityEventMinSpreadHours = 20;
+constexpr uint32 GuildActivityZoningEvent = 2;
+// STAFF ONLY - DO NOT PUBLISH: keep the shell-guild flag out of player patch notes and in-game text.
+// Shell-guild flag: over the last GuildShellWindowDays, if host-guild members made up less than
+// GuildShellMinMemberPercent of raid boss kill participants (at least GuildShellMinKills kills),
+// staff are alerted. Flag only; nothing is locked.
+constexpr uint32 GuildShellWindowDays = 30;
+constexpr uint32 GuildShellMinKills = 3;
+constexpr uint32 GuildShellMinMemberPercent = 90;
+
+std::string StaffReason(Database& database, const std::string& reason)
+{
+	return database.Escape(reason.substr(0, 200));
+}
+
+enum class GuildCreationAttemptResult { Recorded, Failed, NameTaken, NameReserved };
+
+GuildCreationAttemptResult RecordGuildCreationAttempt(Database& database, uint32 character_id, uint32 account_id,
+                                                      uint32 ip, const std::string& name, bool blocked_name,
+                                                      bool& repeated_ip)
+{
+	constexpr int alert_interval = 5 * 60;
+	const auto escaped_name = database.Escape(name);
+	// Check existing names and record warnings under the same lock as guild creation.
+	GuildChangeTransaction transaction(database);
+	if (!transaction) {
+		return GuildCreationAttemptResult::Failed;
+	}
+	auto result = database.QueryDatabase(fmt::format(
+		"SELECT "
+		"EXISTS (SELECT 1 FROM guilds WHERE LOWER(name) = LOWER('{2}')), "
+		"EXISTS (SELECT 1 FROM guild_creation_requests WHERE status = 'pending' "
+		" AND LOWER(guild_name) = LOWER('{2}')), "
+		"({3} AND NOT EXISTS (SELECT 1 FROM guild_creation_attempts "
+		" WHERE account_id = {0} AND guild_name = '{2}' AND warn_blocked_name = 1 "
+		" AND attempted_at > UNIX_TIMESTAMP() - {5})), "
+		"(EXISTS (SELECT 1 FROM guild_creation_attempts WHERE ip = {1} AND attempted_at > UNIX_TIMESTAMP() - {4}) "
+		" OR EXISTS (SELECT 1 FROM guild_creation_requests WHERE ip = {1} AND requested_at > UNIX_TIMESTAMP() - {4}) "
+		" OR EXISTS (SELECT 1 FROM guild_self_service WHERE ip = {1} AND action = 'create' "
+		"     AND changed_at > UNIX_TIMESTAMP() - {4})), "
+		"NOT EXISTS (SELECT 1 FROM guild_creation_attempts WHERE ip = {1} AND warn_repeated_ip = 1 "
+		"     AND attempted_at > UNIX_TIMESTAMP() - {5})",
+		account_id, ip, escaped_name, static_cast<int>(blocked_name),
+		GuildSelfServiceCooldown, alert_interval), false);
+	if (!result.Success() || result.RowCount() != 1) {
+		return GuildCreationAttemptResult::Failed;
+	}
+	auto warnings = *result.begin();
+	if (warnings[0][0] == '1') {
+		return GuildCreationAttemptResult::NameTaken;
+	}
+	if (warnings[1][0] == '1') {
+		return GuildCreationAttemptResult::NameReserved;
+	}
+	const bool warn_blocked = warnings[2][0] == '1';
+	repeated_ip = warnings[3][0] == '1';
+	const bool warn_ip = repeated_ip && warnings[4][0] == '1';
+	auto saved = database.QueryDatabase(fmt::format(
+		"INSERT INTO guild_creation_attempts (character_id, account_id, ip, guild_name, attempted_at, "
+		"blocked_name, warn_blocked_name, warn_repeated_ip, discord_notice_pending) "
+		"VALUES ({}, {}, {}, '{}', UNIX_TIMESTAMP(), {}, {}, {}, {})",
+		character_id, account_id, ip, escaped_name, static_cast<int>(blocked_name),
+		static_cast<int>(warn_blocked), static_cast<int>(warn_ip), static_cast<int>(warn_blocked || warn_ip)), false);
+	return saved.Success() && transaction.Commit() ?
+		GuildCreationAttemptResult::Recorded : GuildCreationAttemptResult::Failed;
+}
+
+const char* GuildCreationEligibilityError(Database& database, int forum_id, const std::string& forum_name)
+{
+	if (forum_name.empty() && forum_id == 0) {
+		return "Link your game account to a forum account before creating a guild.";
+	}
+	auto eligible = database.QueryDatabase(fmt::format(
+		"SELECT 1 FROM account a JOIN character_data c ON c.account_id = a.id "
+		"WHERE {} AND c.level >= {} AND c.is_deleted = 0 LIMIT 1",
+		ForumLinkCondition("a", forum_id, forum_name), BaseGuildManager::GuildCreationMinLevel), false);
+	if (!eligible.Success()) {
+		return "Unable to check your guild creation eligibility. Please try again.";
+	}
+	return eligible.RowCount() != 0 ? nullptr :
+		"Your forum account needs a level 25 or higher character on a linked game account.";
+}
+
+bool ValidGuildName(const std::string& name)
+{
+	if (name.size() < NameFilter::MinGuildNameLength || name.size() > NameFilter::MaxGuildNameLength) {
+		return false;
+	}
+	bool letter_required = true;
+	for (char ch : name) {
+		const bool letter = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+		if (letter_required && !letter) {
+			return false;
+		}
+		if (!letter && ch != ' ' && ch != '-') {
+			return false;
+		}
+		letter_required = !letter;
+	}
+	return !letter_required;
+}
+
+bool HasReservedStaffTitle(const std::string& name)
+{
+	auto words = " " + Strings::ToLower(name) + " ";
+	std::replace(words.begin(), words.end(), '-', ' ');
+	static constexpr const char* titles[] = {
+		" game master ", " game masters ", " gamemaster ", " gamemasters ", " gm ", " g m ",
+		" csr ", " c s r ", " senior guide ", " server admin ", " server administrator ",
+		" server staff ", " quarm staff ",
+	};
+	return std::any_of(std::begin(titles), std::end(titles), [&words](const char* title) {
+		return words.find(title) != std::string::npos;
+	});
+}
+
+std::string GuildNameError(Database& database, const std::string& name, bool* blocked_name = nullptr)
+{
+	const bool valid_format = ValidGuildName(name);
+	// Report a blocked submission even if a separate formatting rule would reject it.
+	if (valid_format || (blocked_name && name.size() <= NameFilter::MaxGuildNameLength)) {
+		if (HasReservedStaffTitle(name)) {
+			if (blocked_name) {
+				*blocked_name = true;
+			}
+			return "That guild name contains a staff title reserved for server staff.";
+		}
+		const auto allowed = NameFilter::CheckBlockedNames(database, name, true);
+		if (allowed && !*allowed) {
+			if (blocked_name) {
+				*blocked_name = true;
+			}
+			return "That guild name is blocked. Inappropriate guild names may result in GM action.";
+		}
+		if (valid_format) {
+			return allowed ? std::string{} : "The name filter is unavailable. Please try again.";
+		}
+	}
+	return fmt::format(
+		"Use {} to {} characters. Use letters with single spaces or hyphens between words.",
+		NameFilter::MinGuildNameLength, NameFilter::MaxGuildNameLength);
+}
+}
 
 const char *const BaseGuildManager::GuildActionNames[_MaxGuildAction] =
 { "HearGuildChat", "SpeakGuildChat", "Invite", "Remove", "Promote", "Demote", "Set_MOTD", "War/Peace" };
@@ -227,15 +562,6 @@ bool BaseGuildManager::_StoreGuildDB(uint32 guild_id) {
 	}
 	GuildInfo *info = res->second;
 
-	std::string query = StringFormat("DELETE FROM guilds WHERE id=%lu", (unsigned long)guild_id);
-
-	//clear out old `guilds` entry
-	auto results = m_db->QueryDatabase(query);
-
-	//clear out old `guild_ranks` entries
-	query = StringFormat("DELETE FROM guild_ranks WHERE guild_id=%lu", (unsigned long)guild_id);
-	results = m_db->QueryDatabase(query);
-
 	//escape our strings.
 	auto name_esc = new char[info->name.length() * 2 + 1];
 	auto motd_esc = new char[info->motd.length() * 2 + 1];
@@ -245,9 +571,9 @@ bool BaseGuildManager::_StoreGuildDB(uint32 guild_id) {
 	m_db->DoEscapeString(motd_set_esc, info->motd_setter.c_str(), info->motd_setter.length());
 
 	//insert the new `guilds` entry
-	query = StringFormat("INSERT INTO guilds (id,name,leader,minstatus,motd,motd_setter) VALUES(%lu,'%s',%lu,%d,'%s', '%s')",
+	std::string query = StringFormat("INSERT INTO guilds (id,name,leader,minstatus,motd,motd_setter) VALUES(%lu,'%s',%lu,%d,'%s', '%s')",
 		(unsigned long)guild_id, name_esc, (unsigned long)info->leader_char_id, info->minstatus, motd_esc, motd_set_esc);
-	results = m_db->QueryDatabase(query);
+	auto results = m_db->QueryDatabase(query, false);
 
 	if (!results.Success())
 	{
@@ -280,7 +606,7 @@ bool BaseGuildManager::_StoreGuildDB(uint32 guild_id) {
 			rankInfo.permissions[GUILD_DEMOTE],
 			rankInfo.permissions[GUILD_MOTD],
 			rankInfo.permissions[GUILD_WARPEACE]);
-		results = m_db->QueryDatabase(query);
+		results = m_db->QueryDatabase(query, false);
 
 		if (!results.Success())
 		{
@@ -295,77 +621,1270 @@ bool BaseGuildManager::_StoreGuildDB(uint32 guild_id) {
 	return true;
 }
 
-uint32 BaseGuildManager::_GetFreeGuildID() {
-	if(m_db == nullptr) {
-		Log(Logs::Detail, Logs::Guilds, "Requested find a free guild ID when we have no database object.");
-		return(GUILD_NONE);
+std::optional<uint32> BaseGuildManager::_GetFreeGuildID(uint32 preferred_id, uint32 ignored_request_id, uint32* available_slots)
+{
+	const auto cap = RuleI(Guild, MaxGuilds);
+	auto occupied = m_db->QueryDatabase(fmt::format(
+		"SELECT id FROM guilds UNION SELECT guild_id FROM guild_ranks "
+		"UNION SELECT guild_id FROM guild_self_service WHERE action = 'disband' AND changed_at > UNIX_TIMESTAMP() - {2} "
+		"UNION SELECT guild_id FROM guild_staff_actions WHERE action IN ('disband', 'abandoned') "
+		"AND acted_at > UNIX_TIMESTAMP() - {2} "
+		"UNION SELECT pending_guild_id FROM guild_creation_requests "
+		"WHERE pending_guild_id IS NOT NULL AND id <> {1} "
+		"UNION SELECT e_zone_guild_id FROM character_data WHERE e_zone_guild_id >= 2 AND e_zone_guild_id < {0} "
+		"UNION SELECT zone_guild_id FROM character_corpses WHERE zone_guild_id >= 2 AND zone_guild_id < {0} "
+		"UNION SELECT guild_id FROM respawn_times WHERE guild_id >= 2 AND guild_id < {0} "
+		"UNION SELECT CAST(value AS UNSIGNED) FROM quest_globals WHERE name LIKE 'time!_guild!_%' ESCAPE '!' "
+		// Accounts force-assigned to an ID would auto-join whichever guild receives it.
+		"UNION SELECT force_guild_id FROM account WHERE force_guild_id >= 2 AND force_guild_id < {0} "
+		"UNION SELECT spawn_condition_values.instance_id FROM spawn_condition_values "
+		"WHERE spawn_condition_values.instance_id >= 2 AND spawn_condition_values.instance_id < {0} "
+		"UNION SELECT zone_guild_id FROM character_corpses_backup WHERE zone_guild_id >= 2 AND zone_guild_id < {0} "
+		"UNION SELECT guild_id FROM guild_activity_status WHERE guild_id >= 2 AND guild_id < {0} "
+		"UNION SELECT guild_id FROM guild_instance_boss_kills WHERE guild_id >= 2 AND guild_id < {0}",
+		cap, ignored_request_id, GuildIdReuseDelay), false);
+	if (!occupied.Success()) {
+		return std::nullopt;
 	}
 
-	std::string query;
-	//this has got to be one of the more retarded things I have seen.
-	//none the less, im too lazy to rewrite it right now.
-	//possibly:
-	//
-	// SELECT t1.id + 1
-	// FROM guilds t1
-	// WHERE NOT EXISTS (
-    //	SELECT *
-    //	FROM guilds t2
-    //	WHERE t2.id = t1.id + 1
-	// )
-	// LIMIT 1
-	//
-	// Seems likely what we should be doing is auto incrementing the guild table
-	// inserting, then getting the id. NOT getting a free id then inserting.
-	// could be a race condition.
-
-	for (auto index = 1; index < RuleI(Guild, MaxGuilds); ++index)
-	{
-        query = StringFormat("SELECT id FROM guilds where id=%i;", index);
-		auto results = m_db->QueryDatabase(query);
-
-		if (!results.Success())
-		{
-			continue;
-		}
-
-		if (results.RowCount() == 0)
-		{
-			Log(Logs::Detail, Logs::Guilds, "Located free guild ID %d in the database", index);
-			return index;
+	const auto upper_bound = static_cast<uint32>(std::max(cap, 2));
+	std::set<uint32> unavailable;
+	for (auto row : occupied) {
+		const auto id = Strings::ToUnsignedInt(row[0]);
+		if (id >= 2 && id < upper_bound) {
+			unavailable.insert(id);
 		}
 	}
-
-	Log(Logs::Detail, Logs::Guilds, "Unable to find a free guild ID when requested.");
+	if (available_slots) {
+		*available_slots = upper_bound - 2 - static_cast<uint32>(unavailable.size());
+	}
+	if (preferred_id != GUILD_NONE) {
+		return preferred_id >= 2 && preferred_id < upper_bound &&
+		       unavailable.count(preferred_id) == 0 ? preferred_id : GUILD_NONE;
+	}
+	for (int id = 2; id < cap; ++id) {
+		if (unavailable.count(id) == 0) {
+			return id;
+		}
+	}
 	return GUILD_NONE;
 }
 
-
-
-uint32 BaseGuildManager::CreateGuild(const char* name, uint32 leader_char_id) {
-	uint32 gid = DBCreateGuild(name, leader_char_id);
-	if(gid == GUILD_NONE)
-		return(GUILD_NONE);
-
-	SendGuildRefresh(gid, true, false, false, false);
-	SendCharRefresh(GUILD_NONE, gid, leader_char_id);
-
-	return(gid);
+bool BaseGuildManager::CheckGuildCapacity()
+{
+	if (!m_db) {
+		return false;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	uint32 available_slots = 0;
+	return _GetFreeGuildID(GUILD_NONE, 0, &available_slots).has_value() &&
+		QueueGuildSlotWarning(*m_db, available_slots) && transaction.Commit();
 }
 
-bool BaseGuildManager::DeleteGuild(uint32 guild_id) {
-	if(!DBDeleteGuild(guild_id))
-		return(false);
+bool BaseGuildManager::ExpirePendingGuildRequests()
+{
+	if (!m_db) {
+		return false;
+	}
+	const auto due = fmt::format("status = 'pending' AND requested_at <= UNIX_TIMESTAMP() - {}",
+		GuildRequestReviewWindow);
+	auto outstanding = m_db->QueryDatabase(fmt::format(
+		"SELECT EXISTS(SELECT 1 FROM guild_creation_requests WHERE {0}) "
+		"OR EXISTS(SELECT 1 FROM guild_disband_requests WHERE {0})", due), false);
+	if (!outstanding.Success() || outstanding.RowCount() != 1) {
+		return false;
+	}
+	if ((*outstanding.begin())[0][0] == '0') {
+		return true;
+	}
 
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	auto creations = m_db->QueryDatabase(fmt::format(
+		"SELECT id, pending_guild_id FROM guild_creation_requests WHERE {} ORDER BY id FOR UPDATE", due), false);
+	if (!creations.Success()) {
+		return false;
+	}
+	for (auto row : creations) {
+		auto expired = m_db->QueryDatabase(fmt::format(
+			"UPDATE guild_creation_requests r "
+			"CROSS JOIN (SELECT COUNT(*) AS total FROM guild_creation_requests WHERE status = 'pending') pending "
+			"SET r.status = 'expired', r.reviewed_at = UNIX_TIMESTAMP(), r.review_notice_pending = 1, "
+			"r.discord_notice_pending = 0, r.discord_review_notice_pending = 1, "
+			"r.discord_pending_count = pending.total - 1, r.discord_notice_queued_at = CURRENT_TIMESTAMP(6) "
+			"WHERE r.id = {} AND r.status = 'pending'", row[0]), false);
+		if (!expired.Success() || expired.RowsAffected() != 1) {
+			return false;
+		}
+		if (row[1]) {
+			const auto guild_id = Strings::ToUnsignedInt(row[1]);
+			uint32 available_slots = 0;
+			const auto released_id = _GetFreeGuildID(guild_id, 0, &available_slots);
+			if (!released_id || (*released_id == guild_id && !QueueGuildSlotWarning(*m_db, available_slots))) {
+				return false;
+			}
+		}
+	}
+
+	auto disbands = m_db->QueryDatabase(fmt::format(
+		"UPDATE guild_disband_requests SET status = 'expired', reviewed_at = UNIX_TIMESTAMP(), "
+		"review_notice_pending = 1, discord_notice_pending = 0 WHERE {}", due), false);
+	return disbands.Success() && transaction.Commit();
+}
+
+bool BaseGuildManager::ReservePendingGuildCreationIds()
+{
+	if (!ExpirePendingGuildRequests()) {
+		return false;
+	}
+	auto outstanding = m_db->QueryDatabase(std::string(
+		"SELECT 1 FROM guild_creation_requests WHERE status = 'pending' AND guild_id IS NULL LIMIT 1"), false);
+	if (!outstanding.Success() || outstanding.RowCount() == 0) {
+		return outstanding.Success();
+	}
+
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	auto requests = m_db->QueryDatabase(std::string(
+		"SELECT id FROM guild_creation_requests WHERE status = 'pending' AND guild_id IS NULL "
+		"ORDER BY id FOR UPDATE"), false);
+	if (!requests.Success()) {
+		return false;
+	}
+	for (auto row : requests) {
+		uint32 available_slots = 0;
+		const auto guild_id = _GetFreeGuildID(GUILD_NONE, 0, &available_slots);
+		if (!guild_id) {
+			return false;
+		}
+		if (*guild_id == GUILD_NONE) {
+			break;
+		}
+		auto reserved = m_db->QueryDatabase(fmt::format(
+			"UPDATE guild_creation_requests SET guild_id = {} "
+			"WHERE id = {} AND status = 'pending' AND guild_id IS NULL", *guild_id, row[0]), false);
+		if (!reserved.Success() || reserved.RowsAffected() != 1 ||
+		    !QueueGuildSlotWarning(*m_db, available_slots - 1)) {
+			return false;
+		}
+	}
+	return transaction.Commit();
+}
+
+uint32 BaseGuildManager::CreateGuild(const char* name, uint32 leader_char_id)
+{
+	if (!m_db || !name || !GuildNameError(*m_db, name).empty()) {
+		return GUILD_NONE;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return GUILD_NONE;
+	}
+	uint32 available_slots = 0;
+	const auto available_id = _GetFreeGuildID(GUILD_NONE, 0, &available_slots);
+	if (!available_id || *available_id == GUILD_NONE) {
+		return GUILD_NONE;
+	}
+	const auto guild_id = DBCreateGuild(name, leader_char_id, *available_id);
+	if (guild_id == GUILD_NONE) {
+		return GUILD_NONE;
+	}
+	if (!QueueGuildSlotWarning(*m_db, available_slots - 1) || !transaction.Commit()) {
+		LocalDeleteGuild(guild_id);
+		return GUILD_NONE;
+	}
+	SendGuildRefresh(guild_id, true, false, false, false);
+	SendCharRefresh(GUILD_NONE, guild_id, leader_char_id);
+	return guild_id;
+}
+
+std::string BaseGuildManager::GuildCreationEligibility(uint32 account_id) const
+{
+	if (!m_db) {
+		return "Unable to check your guild creation eligibility. Please try again.";
+	}
+	auto result = m_db->QueryDatabase(fmt::format(
+		"SELECT forum_id, LOWER(TRIM(forum_name)) FROM account WHERE id = {}", account_id), false);
+	if (!result.Success() || result.RowCount() != 1) {
+		return "Unable to check your guild creation eligibility. Please try again.";
+	}
+	auto row = *result.begin();
+	const auto error = GuildCreationEligibilityError(*m_db, std::max(0, std::atoi(row[0])),
+		m_db->Escape(row[1] ? row[1] : ""));
+	return error ? error : std::string{};
+}
+
+bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id, uint32 ip,
+                                      const std::string& name, uint32 disband_id, std::string& message,
+                                      uint32 request_id, uint32 reviewer_character_id, uint32 reviewer_account_id)
+{
+	const bool disband = disband_id != 0;
+	message = disband ? "The guild change could not be saved. Please try again." :
+		"Guild creation is temporarily unavailable. Please try again.";
+	if (!m_db || disband_id == 1 || disband_id == GUILD_NONE || !ExpirePendingGuildRequests()) {
+		return false;
+	}
+	if (ip == 0) {
+		message = "Your connection could not be verified. Log in again and retry the guild request.";
+		return false;
+	}
+	bool repeated_ip = false;
+	if (!disband) {
+		bool blocked_name = false;
+		auto error = GuildNameError(*m_db, name, &blocked_name);
+		if (request_id == 0 && (error.empty() || blocked_name)) {
+			const auto attempt = RecordGuildCreationAttempt(*m_db, character_id, account_id, ip, name, blocked_name, repeated_ip);
+			if (attempt == GuildCreationAttemptResult::NameTaken) {
+				message = "That guild name is already in use.";
+				return false;
+			}
+			if (attempt == GuildCreationAttemptResult::NameReserved) {
+				message = "That guild name already has a request pending GM review.";
+				return false;
+			}
+			if (attempt == GuildCreationAttemptResult::Failed) {
+				LogError("Could not record a guild creation attempt for character ID {}.", character_id);
+			}
+		}
+		if (!error.empty()) {
+			message = std::move(error);
+			return false;
+		}
+	}
+
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+
+	const auto query = [this](const std::string& sql) { return m_db->QueryDatabase(sql, false); };
+	auto owner = query(fmt::format(
+		"SELECT a.forum_id, LOWER(TRIM(a.forum_name)), a.force_guild_id "
+		"FROM account a JOIN character_data c ON c.account_id = a.id "
+		"WHERE a.id = {} AND c.id = {} AND c.is_deleted = 0 FOR UPDATE",
+		account_id, character_id));
+	if (!owner.Success()) {
+		message = "Could not verify ownership of this character. Please try again.";
+		return false;
+	}
+	if (owner.RowCount() != 1) {
+		message = "This character could not be verified on your account. Log in again and retry.";
+		return false;
+	}
+	auto owner_row = *owner.begin();
+	if (!owner_row[2] || Strings::ToUnsignedInt(owner_row[2]) != 0) {
+		message = "This account has a server-assigned guild and cannot submit guild requests.";
+		return false;
+	}
+	const auto forum_id = std::max(0, std::atoi(owner_row[0]));
+	const std::string normalized_forum_name = owner_row[1] ? owner_row[1] : "";
+	const auto forum_name = m_db->Escape(normalized_forum_name);
+	const auto linked_account = ForumLinkCondition("a", forum_id, forum_name);
+	if (!disband) {
+		if (const auto* error = GuildCreationEligibilityError(*m_db, forum_id, forum_name)) {
+			message = error;
+			return false;
+		}
+		// A guild whose leader character is missing or deleted still counts against the
+		// forum account of its last known leader until a GM resolves it.
+		auto existing_leadership = query(fmt::format(
+			"SELECT c.name, g.name, c.id IS NULL OR c.is_deleted <> 0 OR gm.char_id IS NULL FROM guilds g "
+			"LEFT JOIN character_data c ON c.id = g.leader "
+			"LEFT JOIN guild_members gm ON gm.char_id = g.leader AND gm.guild_id = g.id "
+			"JOIN account a ON a.id = COALESCE(c.account_id, NULLIF(g.leader_account_id, 0)) "
+			"WHERE g.id > 1 AND {} ORDER BY g.id LIMIT 1", linked_account));
+		if (!existing_leadership.Success()) {
+			return false;
+		}
+		if (existing_leadership.RowCount() != 0) {
+			auto leader = *existing_leadership.begin();
+			message = leader[2][0] == '1' ?
+				fmt::format("'{}' on your linked forum account has no active leader. Petition a GM to transfer "
+					"leadership or disband it before creating another guild.", leader[1]) :
+				fmt::format("{} already leads '{}' on your linked forum account.", leader[0], leader[1]);
+			return false;
+		}
+		if (request_id == 0) {
+			auto rejected = query(fmt::format(
+				"SELECT r.reviewed_at + {0} - UNIX_TIMESTAMP() "
+				"FROM guild_creation_requests r LEFT JOIN account a ON a.id = r.account_id "
+				"WHERE r.status = 'rejected' AND r.reviewed_at > UNIX_TIMESTAMP() - {0} "
+				"AND (r.account_id = {1} OR r.ip = {2} OR {3}) "
+				"ORDER BY r.reviewed_at DESC LIMIT 1",
+				GuildCreationRejectionCooldown, account_id, ip, linked_account));
+			if (!rejected.Success()) {
+				message = "Could not check the guild request cooldown. Please try again.";
+				return false;
+			}
+			if (rejected.RowCount() != 0) {
+				message = fmt::format("A recent guild creation request was rejected. Try again in {}.",
+					Strings::SecondsToTime(std::atoi((*rejected.begin())[0])));
+				return false;
+			}
+		}
+	}
+	auto cooldown = query(fmt::format(
+		"SELECT h.changed_at + {0} - UNIX_TIMESTAMP(), h.account_id = {1}, COALESCE({3} OR {4}, 0) "
+		"FROM guild_self_service h LEFT JOIN account a ON a.id = h.account_id "
+		"WHERE h.changed_at > UNIX_TIMESTAMP() - {0} AND "
+		"(h.account_id = {1} OR h.ip = {2} OR {3} OR {4}) "
+		"ORDER BY h.changed_at DESC LIMIT 1",
+		GuildSelfServiceCooldown, account_id, ip,
+		ForumLinkCondition("h", forum_id, forum_name), linked_account));
+	if (!cooldown.Success()) {
+		message = "Could not check the guild request cooldown. Please try again.";
+		return false;
+	}
+	if (cooldown.RowCount() != 0) {
+		auto row = *cooldown.begin();
+		const char* scope = "IP address";
+		if (Strings::ToUnsignedInt(row[1])) {
+			scope = "game account";
+		} else if (Strings::ToUnsignedInt(row[2])) {
+			scope = "forum account";
+		}
+		message = fmt::format("Your {} is on the seven-day guild request cooldown. Try again in {}.",
+			scope, Strings::SecondsToTime(std::atoi(row[0])));
+		return false;
+	}
+
+	auto membership = query(fmt::format("SELECT guild_id FROM guild_members WHERE char_id = {} FOR UPDATE", character_id));
+	if (!membership.Success()) {
+		return false;
+	}
+
+	auto guild_id = disband_id;
+	if (disband) {
+		auto guild = query(fmt::format("SELECT id FROM guilds WHERE id = {} AND leader = {} FOR UPDATE",
+			guild_id, character_id));
+		if (!guild.Success() || guild.RowCount() != 1 || membership.RowCount() != 1 ||
+		    Strings::ToUnsignedInt((*membership.begin())[0]) != guild_id) {
+			message = "Only the current leader can disband this guild.";
+			return false;
+		}
+
+		if (!CheckGuildDisbandAssignment(*m_db, guild_id, message)) {
+			return false;
+		}
+
+		if (request_id == 0) {
+			auto pending = query(fmt::format(
+				"SELECT id FROM guild_disband_requests WHERE guild_id = {} AND status = 'pending' LIMIT 1",
+				guild_id));
+			if (!pending.Success()) {
+				return false;
+			}
+			if (pending.RowCount() != 0) {
+				message = fmt::format("This guild already has a pending disband request #{}.", (*pending.begin())[0]);
+				return false;
+			}
+			auto queued = query(fmt::format(
+				"INSERT INTO guild_disband_requests (guild_id, character_id, account_id, ip, requested_at, discord_notice_pending) "
+				"VALUES ({}, {}, {}, {}, UNIX_TIMESTAMP(), 1)", guild_id, character_id, account_id, ip));
+			if (!queued.Success() || !transaction.Commit()) {
+				return false;
+			}
+			message = fmt::format("Guild disband request #{} queued for GM review.", queued.LastInsertedID());
+			return true;
+		}
+
+		auto pending = query(fmt::format(
+			"SELECT id FROM guild_disband_requests WHERE id = {} AND guild_id = {} AND character_id = {} "
+			"AND account_id = {} AND ip = {} AND status = 'pending' "
+			"AND requested_at > UNIX_TIMESTAMP() - {} FOR UPDATE",
+			request_id, guild_id, character_id, account_id, ip, GuildRequestReviewWindow));
+		if (!pending.Success() || pending.RowCount() != 1) {
+			message = "That guild disband request is no longer pending.";
+			return false;
+		}
+
+		// The requester and anyone on the requester's forum identity must get independent review.
+		auto reviewer = query(fmt::format(
+			"SELECT a.forum_id, LOWER(TRIM(a.forum_name)), COALESCE({}, 0) "
+			"FROM account a JOIN character_data c ON c.account_id = a.id "
+			"WHERE a.id = {} AND c.id = {} AND a.status >= {} AND c.is_deleted = 0",
+			linked_account, reviewer_account_id, reviewer_character_id, static_cast<int>(AccountStatus::GMAdmin)));
+		if (!reviewer.Success() || reviewer.RowCount() != 1 || reviewer_account_id == account_id ||
+		    (*reviewer.begin())[2][0] == '1') {
+			message = "An independent GM administrator must approve this request.";
+			return false;
+		}
+		auto reviewer_row = *reviewer.begin();
+		const auto reviewer_forum = std::max(0, std::atoi(reviewer_row[0]));
+		const auto reviewer_name = m_db->Escape(reviewer_row[1] ? reviewer_row[1] : "");
+		auto affiliated = query(fmt::format(
+			"SELECT 1 FROM guild_members gm JOIN character_data c ON c.id = gm.char_id "
+			"JOIN account a ON a.id = c.account_id WHERE gm.guild_id = {} "
+			"AND (a.id = {} OR {}) LIMIT 1",
+			guild_id, reviewer_account_id, ForumLinkCondition("a", reviewer_forum, reviewer_name)));
+		if (!affiliated.Success() || affiliated.RowCount() != 0) {
+			message = "A GM administrator with no characters in the guild must approve this request.";
+			return false;
+		}
+	} else {
+		if (membership.RowCount() != 0) {
+			message = "Leave your current guild before creating a guild.";
+			return false;
+		}
+		const auto escaped_name = m_db->Escape(name);
+		auto duplicate = query(fmt::format("SELECT id FROM guilds WHERE LOWER(name) = LOWER('{}') LIMIT 1",
+			escaped_name));
+		if (!duplicate.Success()) {
+			return false;
+		}
+		if (duplicate.RowCount() != 0) {
+			message = "That guild name is already in use.";
+			return false;
+		}
+		if (request_id == 0) {
+			auto pending = query(fmt::format(
+				"SELECT r.id, r.guild_id, r.account_id = {0} OR COALESCE({2}, 0), r.ip = {1} "
+				"FROM guild_creation_requests r LEFT JOIN account a ON a.id = r.account_id "
+				"WHERE r.status = 'pending' AND (r.account_id = {0} OR {2} OR r.ip = {1} "
+				"OR LOWER(r.guild_name) = LOWER('{3}')) "
+				"ORDER BY 3 DESC, 4 DESC, r.id LIMIT 1", account_id, ip, linked_account, escaped_name));
+			if (!pending.Success()) {
+				return false;
+			}
+			if (pending.RowCount() != 0) {
+				auto existing = *pending.begin();
+				if (existing[2][0] == '1') {
+					message = fmt::format("Your account or a linked forum account already has pending guild request #{}.", existing[0]);
+				} else if (existing[3][0] == '1') {
+					message = "A guild creation request from your IP address is already pending GM review.";
+				} else {
+					message = "That guild name already has a request pending GM review.";
+				}
+				return false;
+			}
+			uint32 available_slots = 0;
+			const auto available_id = _GetFreeGuildID(GUILD_NONE, 0, &available_slots);
+			if (!available_id) {
+				message = "Could not check for an available guild slot. Please try again.";
+				return false;
+			}
+			if (*available_id == GUILD_NONE) {
+				message = "All guild slots are in use. Please try again when one opens.";
+				return false;
+			}
+			guild_id = *available_id;
+			auto sequence_name = normalized_forum_name;
+			if (sequence_name.empty()) {
+				auto named_accounts = query(fmt::format(
+					"SELECT DISTINCT LOWER(TRIM(forum_name)) FROM account "
+					"WHERE forum_id = {} AND TRIM(forum_name) <> '' LIMIT 2", forum_id));
+				if (!named_accounts.Success()) {
+					return false;
+				}
+				if (named_accounts.RowCount() == 1) {
+					sequence_name = (*named_accounts.begin())[0];
+				}
+			}
+			const auto forum_key = m_db->Escape(sequence_name.empty()
+				? fmt::format("id:{}", forum_id)
+				: "name:" + sequence_name);
+			// GuildChangeTransaction holds the lifecycle lock until commit.
+			auto sequence = query(fmt::format(
+				"SELECT COALESCE(MAX(forum_request_number), 0) + 1 "
+				"FROM guild_creation_requests WHERE forum_request_key = '{}'", forum_key));
+			if (!sequence.Success() || sequence.RowCount() != 1) {
+				return false;
+			}
+			const auto forum_request_number = Strings::ToUnsignedBigInt((*sequence.begin())[0]);
+			auto queued = query(fmt::format(
+				"INSERT INTO guild_creation_requests "
+				"(guild_name, guild_id, character_id, account_id, ip, requested_at, discord_pending_count, discord_notice_queued_at, repeated_ip, "
+				"forum_request_key, forum_request_number) "
+				"SELECT '{}', {}, {}, {}, {}, UNIX_TIMESTAMP(), COUNT(*) + 1, CURRENT_TIMESTAMP(6), {}, '{}', {} "
+				"FROM guild_creation_requests WHERE status = 'pending'",
+				escaped_name, guild_id, character_id, account_id, ip, static_cast<int>(repeated_ip),
+				forum_key, forum_request_number));
+			if (!queued.Success() || !QueueGuildSlotWarning(*m_db, available_slots - 1) || !transaction.Commit()) {
+				message = "Could not save your request for GM review. Please try again.";
+				return false;
+			}
+			message = fmt::format("Forum request #{}. Review ID: {}. Reserved Guild ID: {}. Your guild '{}' is pending GM approval.",
+				forum_request_number, queued.LastInsertedID(), guild_id, name);
+			return true;
+		}
+
+		auto pending = query(fmt::format(
+			"SELECT r.pending_guild_id, a.id = r.account_id OR COALESCE({}, 0) FROM guild_creation_requests r "
+			"JOIN character_data c ON c.id = {} AND c.account_id = {} AND c.is_deleted = 0 "
+			"JOIN account a ON a.id = c.account_id AND a.status >= {} "
+			"WHERE r.id = {} AND r.character_id = {} AND r.account_id = {} AND r.ip = {} "
+			"AND r.guild_name = '{}' AND r.pending_guild_id IS NOT NULL "
+			"AND r.requested_at > UNIX_TIMESTAMP() - {} FOR UPDATE",
+			linked_account, reviewer_character_id, reviewer_account_id, static_cast<int>(AccountStatus::GMAdmin),
+			request_id, character_id, account_id, ip, escaped_name, GuildRequestReviewWindow));
+		if (!pending.Success() || pending.RowCount() != 1) {
+			message = "A GM administrator must approve a pending guild creation request.";
+			return false;
+		}
+		if ((*pending.begin())[1][0] == '1') {
+			message = "An independent GM administrator must approve this guild request.";
+			return false;
+		}
+		const auto reserved_id = Strings::ToUnsignedInt((*pending.begin())[0]);
+		const auto available_id = _GetFreeGuildID(reserved_id, request_id);
+		if (!available_id) {
+			message = "Could not verify the reserved guild slot. Please try again.";
+			return false;
+		}
+		if (*available_id != reserved_id) {
+			message = "The requested guild ID is no longer available.";
+			return false;
+		}
+		guild_id = DBCreateGuild(name.c_str(), character_id, reserved_id);
+		if (guild_id == GUILD_NONE) {
+			message = "The guild could not be created in its reserved slot.";
+			return false;
+		}
+	}
+
+	const auto record = fmt::format(
+		"INSERT INTO guild_self_service (guild_id, character_id, account_id, forum_id, forum_name, ip, action, changed_at) "
+		"VALUES ({}, {}, {}, {}, '{}', {}, '{}', UNIX_TIMESTAMP())",
+		guild_id, character_id, account_id, forum_id, forum_name, ip, disband ? "disband" : "create");
+
+	const bool saved = disband ? DBDeleteGuild(guild_id) &&
+		query(fmt::format(
+			"UPDATE guild_disband_requests SET status = 'approved', reviewed_at = UNIX_TIMESTAMP(), "
+			"reviewer_character_id = {}, discord_notice_pending = 0 WHERE id = {} AND status = 'pending' "
+			"AND requested_at > UNIX_TIMESTAMP() - {}",
+			reviewer_character_id, request_id, GuildRequestReviewWindow)).RowsAffected() == 1 :
+		query(fmt::format("INSERT INTO guild_members (char_id, guild_id, rank, public_note) VALUES ({}, {}, {}, '')",
+			character_id, guild_id, GUILD_LEADER)).Success() &&
+		query(fmt::format("UPDATE guilds SET raid_enabled = 1 WHERE id = {}", guild_id)).Success() &&
+		query(fmt::format(
+			"UPDATE guild_creation_requests r "
+			"CROSS JOIN (SELECT COUNT(*) AS total FROM guild_creation_requests WHERE status = 'pending') pending "
+			"SET r.status = 'approved', r.guild_id = {}, r.reviewed_at = UNIX_TIMESTAMP(), "
+			"r.reviewer_character_id = {}, r.review_notice_pending = 1, r.discord_notice_pending = 0, "
+			"r.discord_review_notice_pending = 1, r.discord_pending_count = pending.total - 1, "
+			"r.discord_notice_queued_at = CURRENT_TIMESTAMP(6) "
+			"WHERE r.id = {} AND r.status = 'pending' AND r.requested_at > UNIX_TIMESTAMP() - {}",
+			guild_id, reviewer_character_id, request_id, GuildRequestReviewWindow)).RowsAffected() == 1;
+	if (!saved || !query(record).Success() || !transaction.Commit()) {
+		if (!disband) {
+			LocalDeleteGuild(guild_id);
+		}
+		return false;
+	}
+	if (disband) {
+		LocalDeleteGuild(guild_id);
+		SendGuildDelete(guild_id);
+		message = fmt::format("Disband request #{} approved. Guild {} has been disbanded.", request_id, guild_id);
+	} else {
+		m_guilds.at(guild_id)->raid_enabled = 1;
+		SendGuildRefresh(guild_id, true, false, false, false);
+		SendCharRefresh(GUILD_NONE, guild_id, character_id);
+		message = fmt::format("Guild {} approved. '{}' has been created.", guild_id, name);
+	}
+	return true;
+}
+
+bool BaseGuildManager::ReviewPlayerGuildCreation(uint32 request_id, uint32 guild_id, uint32 reviewer_character_id,
+                                                uint32 reviewer_account_id, bool approve, std::string& message)
+{
+	message = "There is no pending creation request with that request ID and guild ID.";
+	if (request_id == 0 || guild_id < 2 || guild_id == GUILD_NONE || !ExpirePendingGuildRequests()) {
+		return false;
+	}
+	auto result = m_db->QueryDatabase(fmt::format(
+		"SELECT r.guild_name, r.character_id, r.account_id, r.ip, a.forum_id, LOWER(TRIM(a.forum_name)) "
+		"FROM guild_creation_requests r LEFT JOIN account a ON a.id = r.account_id "
+		"WHERE r.id = {} AND r.pending_guild_id = {} AND r.requested_at > UNIX_TIMESTAMP() - {}",
+		request_id, guild_id, GuildRequestReviewWindow), false);
+	if (!result.Success() || result.RowCount() != 1) {
+		return false;
+	}
+	auto row = *result.begin();
+	const auto character_id = Strings::ToUnsignedInt(row[1]);
+	if (approve) {
+		return ChangePlayerGuild(character_id, Strings::ToUnsignedInt(row[2]),
+			Strings::ToUnsignedInt(row[3]), row[0], 0, message,
+			request_id, reviewer_character_id, reviewer_account_id);
+	}
+
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	const auto forum_id = row[4] ? std::max(0, std::atoi(row[4])) : 0;
+	const auto forum_name = m_db->Escape(row[5] ? row[5] : "");
+	auto rejected = m_db->QueryDatabase(fmt::format(
+		"UPDATE guild_creation_requests r "
+		"JOIN character_data c ON c.id = {} AND c.account_id = {} AND c.is_deleted = 0 "
+		"JOIN account a ON a.id = c.account_id AND a.status >= {} "
+		"CROSS JOIN (SELECT COUNT(*) AS total FROM guild_creation_requests WHERE status = 'pending') pending "
+		"SET r.status = 'rejected', r.reviewed_at = UNIX_TIMESTAMP(), r.reviewer_character_id = c.id, "
+		"r.review_notice_pending = 1, r.discord_notice_pending = 0, "
+		"r.discord_review_notice_pending = 1, r.discord_pending_count = pending.total - 1, "
+		"r.discord_notice_queued_at = CURRENT_TIMESTAMP(6) "
+		"WHERE r.id = {} AND r.pending_guild_id = {} AND r.requested_at > UNIX_TIMESTAMP() - {} "
+		"AND a.id <> r.account_id AND COALESCE({}, 0) = 0",
+		reviewer_character_id, reviewer_account_id, static_cast<int>(AccountStatus::GMAdmin), request_id,
+		guild_id, GuildRequestReviewWindow, ForumLinkCondition("a", forum_id, forum_name)), false);
+	if (!rejected.Success() || rejected.RowsAffected() != 1) {
+		message = "An independent GM administrator must review this request before it expires.";
+		return false;
+	}
+	uint32 available_slots = 0;
+	const auto released_id = _GetFreeGuildID(guild_id, 0, &available_slots);
+	if (!released_id || (*released_id == guild_id && !QueueGuildSlotWarning(*m_db, available_slots)) ||
+	    !transaction.Commit()) {
+		return false;
+	}
+	SendCharRefresh(GUILD_NONE, 0, character_id);
+	message = fmt::format("Guild creation request #{} for guild ID {} rejected.", request_id, guild_id);
+	return true;
+}
+
+bool BaseGuildManager::ReviewPlayerGuildDisband(uint32 request_id, uint32 reviewer_character_id,
+                                                uint32 reviewer_account_id, bool approve, std::string& message)
+{
+	message = "That guild disband request is no longer pending.";
+	if (request_id == 0 || !ExpirePendingGuildRequests()) {
+		return false;
+	}
+	if (!approve) {
+		auto result = m_db->QueryDatabase(fmt::format(
+			"UPDATE guild_disband_requests r "
+			"JOIN character_data c ON c.id = {} AND c.account_id = {} AND c.is_deleted = 0 "
+			"JOIN account a ON a.id = c.account_id AND a.status >= {} "
+			"SET r.status = 'rejected', r.reviewed_at = UNIX_TIMESTAMP(), r.reviewer_character_id = c.id, "
+			"r.discord_notice_pending = 0 WHERE r.id = {} AND r.status = 'pending' "
+			"AND r.requested_at > UNIX_TIMESTAMP() - {}",
+			reviewer_character_id, reviewer_account_id, static_cast<int>(AccountStatus::GMAdmin),
+			request_id, GuildRequestReviewWindow), false);
+		if (!result.Success() || result.RowsAffected() != 1) {
+			return false;
+		}
+		message = fmt::format("Disband request #{} rejected.", request_id);
+		return true;
+	}
+
+	auto result = m_db->QueryDatabase(fmt::format(
+		"SELECT guild_id, character_id, account_id, ip FROM guild_disband_requests "
+		"WHERE id = {} AND status = 'pending' AND requested_at > UNIX_TIMESTAMP() - {}",
+		request_id, GuildRequestReviewWindow), false);
+	if (!result.Success() || result.RowCount() != 1) {
+		return false;
+	}
+	auto row = *result.begin();
+	return ChangePlayerGuild(Strings::ToUnsignedInt(row[1]), Strings::ToUnsignedInt(row[2]),
+		Strings::ToUnsignedInt(row[3]), "", Strings::ToUnsignedInt(row[0]), message,
+		request_id, reviewer_character_id, reviewer_account_id);
+}
+
+bool BaseGuildManager::StaffSetGuildLeader(uint32 guild_id, uint32 leader_char_id, uint32 reviewer_character_id,
+                                           uint32 reviewer_account_id, const std::string& reason, std::string& message)
+{
+	message = "The guild leader could not be changed. Please try again.";
+	if (!m_db || guild_id <= 1 || guild_id == GUILD_NONE || leader_char_id == 0) {
+		return false;
+	}
+	if (reason.empty()) {
+		message = "Give the petition reference or a short reason.";
+		return false;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	const auto query = [this](const std::string& sql) { return m_db->QueryDatabase(sql, false); };
+	if (!StaffReviewerIsAdmin(*m_db, reviewer_character_id, reviewer_account_id)) {
+		message = "Only a GM administrator can change guild ownership.";
+		return false;
+	}
+	auto guild = query(fmt::format("SELECT name, leader FROM guilds WHERE id = {} FOR UPDATE", guild_id));
+	if (!guild.Success()) {
+		return false;
+	}
+	if (guild.RowCount() != 1) {
+		message = fmt::format("Guild ID {} could not be found.", guild_id);
+		return false;
+	}
+	const std::string guild_name = (*guild.begin())[0];
+	const auto old_leader = Strings::ToUnsignedInt((*guild.begin())[1]);
+	if (old_leader == leader_char_id) {
+		message = "That character already leads this guild.";
+		return false;
+	}
+	auto member = query(fmt::format(
+		"SELECT c.name FROM guild_members gm JOIN character_data c ON c.id = gm.char_id AND c.is_deleted = 0 "
+		"WHERE gm.char_id = {} AND gm.guild_id = {} FOR UPDATE", leader_char_id, guild_id));
+	if (!member.Success()) {
+		return false;
+	}
+	if (member.RowCount() != 1) {
+		message = "The new leader must be an active member of this guild.";
+		return false;
+	}
+	const std::string leader_name = (*member.begin())[0];
+	auto other = query(fmt::format(
+		"SELECT name FROM guilds WHERE leader = {} AND id <> {} AND id > 1 LIMIT 1", leader_char_id, guild_id));
+	if (!other.Success()) {
+		return false;
+	}
+	if (other.RowCount() != 0) {
+		message = fmt::format("{} already leads '{}'.", leader_name, (*other.begin())[0]);
+		return false;
+	}
+	// Staff may override one guild per forum account, but must see that they are doing so.
+	auto forum_leader = query(fmt::format(
+		"SELECT g.name FROM character_data nc JOIN account na ON na.id = nc.account_id "
+		"JOIN guilds g ON g.id > 1 AND g.id <> {} "
+		"LEFT JOIN character_data c ON c.id = g.leader "
+		"JOIN account a ON a.id = COALESCE(c.account_id, NULLIF(g.leader_account_id, 0)) "
+		"WHERE nc.id = {} AND {} LIMIT 1", guild_id, leader_char_id, LinkedAccountsCondition("na", "a")));
+	if (!forum_leader.Success()) {
+		return false;
+	}
+
+	const bool saved =
+		query(fmt::format(
+			"UPDATE guilds g JOIN character_data c ON c.id = {} "
+			"SET g.leader = c.id, g.leader_account_id = c.account_id WHERE g.id = {}",
+			leader_char_id, guild_id)).RowsAffected() == 1 &&
+		query(fmt::format("UPDATE guild_members SET `rank` = {} WHERE char_id = {} AND guild_id = {}",
+			GUILD_OFFICER, old_leader, guild_id)).Success() &&
+		query(fmt::format("UPDATE guild_members SET `rank` = {} WHERE char_id = {} AND guild_id = {}",
+			GUILD_LEADER, leader_char_id, guild_id)).Success() &&
+		// The inactivity warning belongs to the previous leader.
+		query(fmt::format("DELETE FROM guild_abandonment_notices WHERE guild_id = {}", guild_id)).Success() &&
+		// A disband request from the previous leader no longer applies.
+		query(fmt::format(
+			"UPDATE guild_disband_requests SET status = 'rejected', reviewed_at = UNIX_TIMESTAMP(), "
+			"reviewer_character_id = {}, discord_notice_pending = 0 WHERE guild_id = {} AND status = 'pending'",
+			reviewer_character_id, guild_id)).Success() &&
+		query(fmt::format(
+			"INSERT INTO guild_staff_actions (guild_id, guild_name, action, old_leader_id, new_leader_id, "
+			"reviewer_character_id, reason, acted_at) VALUES ({}, '{}', 'set_leader', {}, {}, {}, '{}', UNIX_TIMESTAMP())",
+			guild_id, m_db->Escape(guild_name), old_leader, leader_char_id, reviewer_character_id,
+			StaffReason(*m_db, reason))).Success() &&
+		query(fmt::format(
+			"UPDATE guild_orphan_warnings SET resolved_at = UNIX_TIMESTAMP(), discord_notice_pending = 0 "
+			"WHERE guild_id = {} AND resolved_at IS NULL", guild_id)).Success();
+	if (!saved || !transaction.Commit()) {
+		return false;
+	}
+
+	// Apply the change live, not only in the database. Order matters: each zone first reloads the
+	// two characters' ranks, then reloads the guild (new leader_char_id) and resends guild tags and
+	// raid ranks for every member it holds, so no client is left showing the old leader.
+	auto cached = m_guilds.find(guild_id);
+	if (cached != m_guilds.end()) {
+		cached->second->leader_char_id = leader_char_id;
+	}
+	SendCharRefresh(GUILD_NONE, guild_id, old_leader);
+	SendCharRefresh(GUILD_NONE, guild_id, leader_char_id);
+	SendGuildRefresh(guild_id, false, false, true, false);
+	message = fmt::format("{} now leads '{}' ({}).", leader_name, guild_name, guild_id);
+	if (forum_leader.RowCount() != 0) {
+		message += fmt::format(" Note: {}'s forum account also leads '{}'.", leader_name, (*forum_leader.begin())[0]);
+	}
+	return true;
+}
+
+bool BaseGuildManager::StaffDisbandGuild(uint32 guild_id, uint32 reviewer_character_id, uint32 reviewer_account_id,
+                                         const std::string& reason, std::string& message)
+{
+	message = "The guild could not be disbanded. Please try again.";
+	if (!m_db || guild_id <= 1 || guild_id == GUILD_NONE) {
+		return false;
+	}
+	if (reason.empty()) {
+		message = "Give the petition reference or a short reason.";
+		return false;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	const auto query = [this](const std::string& sql) { return m_db->QueryDatabase(sql, false); };
+	if (!StaffReviewerIsAdmin(*m_db, reviewer_character_id, reviewer_account_id)) {
+		message = "Only a GM administrator can disband a guild.";
+		return false;
+	}
+	auto guild = query(fmt::format("SELECT name, leader FROM guilds WHERE id = {} FOR UPDATE", guild_id));
+	if (!guild.Success()) {
+		return false;
+	}
+	if (guild.RowCount() != 1) {
+		message = fmt::format("Guild ID {} could not be found.", guild_id);
+		return false;
+	}
+	const std::string guild_name = (*guild.begin())[0];
+	const auto old_leader = Strings::ToUnsignedInt((*guild.begin())[1]);
+
+	// Same independence rule as the player disband review.
+	auto affiliated = query(fmt::format(
+		"SELECT 1 FROM account ra JOIN guild_members gm ON gm.guild_id = {} "
+		"JOIN character_data c ON c.id = gm.char_id JOIN account a ON a.id = c.account_id "
+		"WHERE ra.id = {} AND {} LIMIT 1", guild_id, reviewer_account_id, LinkedAccountsCondition("ra", "a")));
+	if (!affiliated.Success()) {
+		return false;
+	}
+	if (affiliated.RowCount() != 0) {
+		message = "A GM administrator with no characters in the guild must disband it.";
+		return false;
+	}
+	if (!CheckGuildDisbandAssignment(*m_db, guild_id, message)) {
+		return false;
+	}
+	const bool saved =
+		query(fmt::format(
+			"UPDATE guild_disband_requests SET status = 'approved', reviewed_at = UNIX_TIMESTAMP(), "
+			"reviewer_character_id = {}, discord_notice_pending = 0 WHERE guild_id = {} AND status = 'pending'",
+			reviewer_character_id, guild_id)).Success() &&
+		DBDeleteGuild(guild_id) &&
+		query(fmt::format(
+			"INSERT INTO guild_staff_actions (guild_id, guild_name, action, old_leader_id, new_leader_id, "
+			"reviewer_character_id, reason, acted_at) VALUES ({}, '{}', 'disband', {}, 0, {}, '{}', UNIX_TIMESTAMP())",
+			guild_id, m_db->Escape(guild_name), old_leader, reviewer_character_id,
+			StaffReason(*m_db, reason))).Success() &&
+		query(fmt::format(
+			"UPDATE guild_orphan_warnings SET resolved_at = UNIX_TIMESTAMP(), discord_notice_pending = 0 "
+			"WHERE guild_id = {} AND resolved_at IS NULL", guild_id)).Success();
+	if (!saved || !transaction.Commit()) {
+		return false;
+	}
+	LocalDeleteGuild(guild_id);
 	SendGuildDelete(guild_id);
+	message = fmt::format("Guild '{}' ({}) has been disbanded by staff.", guild_name, guild_id);
+	return true;
+}
 
-	return(true);
+bool BaseGuildManager::CheckGuildLeaders()
+{
+	if (!m_db) {
+		return false;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	const auto query = [this](const std::string& sql) { return m_db->QueryDatabase(sql, false).Success(); };
+	return
+		// Keep the last known leader account current, including after character transfers.
+		query(
+			"UPDATE guilds g JOIN character_data c ON c.id = g.leader "
+			"SET g.leader_account_id = c.account_id WHERE g.id > 1 AND g.leader_account_id <> c.account_id") &&
+		// Record guilds whose leader character is missing, deleted or no longer a member. A guild that was resolved
+		// and becomes orphaned again is reopened and posted again.
+		query(
+			"INSERT INTO guild_orphan_warnings (guild_id, leader_id, first_seen) "
+			"SELECT g.id, g.leader, UNIX_TIMESTAMP() FROM guilds g "
+			"LEFT JOIN character_data c ON c.id = g.leader "
+			"LEFT JOIN guild_members gm ON gm.char_id = g.leader AND gm.guild_id = g.id "
+			"WHERE g.id > 1 AND (c.id IS NULL OR c.is_deleted <> 0 OR gm.char_id IS NULL) "
+			"ON DUPLICATE KEY UPDATE "
+			"discord_notice_pending = IF(resolved_at IS NULL, discord_notice_pending, 1), "
+			"first_seen = IF(resolved_at IS NULL, first_seen, VALUES(first_seen)), "
+			"resolved_at = NULL") &&
+		// Close warnings for guilds that were fixed outside the staff commands.
+		query(
+			"UPDATE guild_orphan_warnings w LEFT JOIN guilds g ON g.id = w.guild_id "
+			"LEFT JOIN character_data c ON c.id = g.leader AND c.is_deleted = 0 "
+			"LEFT JOIN guild_members gm ON gm.char_id = g.leader AND gm.guild_id = g.id "
+			"SET w.resolved_at = UNIX_TIMESTAMP(), w.discord_notice_pending = 0 "
+			"WHERE w.resolved_at IS NULL AND (g.id IS NULL OR g.leader <> w.leader_id OR "
+			"(c.id IS NOT NULL AND gm.char_id IS NOT NULL))") &&
+		transaction.Commit();
+}
 
+bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>& broadcasts, std::string* skip_reason)
+{
+	if (skip_reason) {
+		*skip_reason = "Database evaluation failed.";
+	}
+	if (!m_db) {
+		return false;
+	}
+	const auto query = [this](const std::string& sql) { return m_db->QueryDatabase(sql, false); };
+
+	// One baseline per guild character per day; the first sample of the day is kept.
+	if (!query(
+		"INSERT IGNORE INTO character_activity_daily (character_id, day, time_played, exp, aa_exp, aa_points_spent, level) "
+		"SELECT c.id, UNIX_TIMESTAMP() DIV 86400, c.time_played, c.exp, c.aa_exp, c.aa_points_spent, c.level "
+		"FROM guild_members gm JOIN character_data c ON c.id = gm.char_id AND c.is_deleted = 0 "
+		"WHERE gm.guild_id > 1").Success() ||
+		!query(fmt::format("DELETE FROM character_activity_daily WHERE day < UNIX_TIMESTAMP() DIV 86400 - {}",
+			GuildActivityWindowDays + 1)).Success() ||
+		!query(fmt::format("DELETE FROM guild_instance_boss_kills WHERE killed_at < UNIX_TIMESTAMP() - {}",
+			GuildShellWindowDays * GuildAbandonmentDay)).Success()) {
+		return false;
+	}
+
+	// A disabled or shortened required event stream must not be interpreted as inactivity.
+	// Baselines are still sampled above, so a temporary logging outage cannot erase playtime history.
+	auto event_settings = query(fmt::format(
+		"SELECT COUNT(*) FROM player_event_log_settings WHERE id IN ({}) "
+		"AND event_enabled = 1 AND (retention_days = 0 OR retention_days >= {})",
+		GuildActivityRequiredLogTypes, GuildActivityWindowDays));
+	if (!event_settings.Success() || event_settings.RowCount() != 1 ||
+		Strings::ToUnsignedInt((*event_settings.begin())[0]) != GuildActivityRequiredLogTypeCount) {
+		if (skip_reason) {
+			*skip_reason = "Required player event logs are disabled or retained for less than seven days.";
+		}
+		Log(Logs::General, Logs::Guilds, "Guild activity check skipped: required player event logs are disabled or retained for less than seven days.");
+		return false;
+	}
+
+	// The oldest retained zoning row must reach back at least six days, and the
+	// event pipeline must still be producing zoning rows in the last 24 hours.
+	auto continuity = query(fmt::format(
+		"SELECT COALESCE((SELECT MIN(created_at) FROM player_event_logs FORCE INDEX (event_created_at) "
+		"WHERE event_type_id = {0}) <= NOW() - INTERVAL {1} DAY, 0), "
+		"EXISTS (SELECT 1 FROM player_event_logs FORCE INDEX (event_created_at) "
+		"WHERE event_type_id = {0} AND created_at >= NOW() - INTERVAL 1 DAY AND created_at <= NOW())",
+		GuildActivityZoningEvent, GuildActivityWindowDays - 1));
+	if (!continuity.Success() || continuity.RowCount() != 1 ||
+		Strings::ToUnsignedInt((*continuity.begin())[0]) == 0 ||
+		Strings::ToUnsignedInt((*continuity.begin())[1]) == 0) {
+		if (skip_reason) {
+			*skip_reason = "Player event logs do not cover the activity window or have stopped arriving.";
+		}
+		Log(Logs::General, Logs::Guilds, "Guild activity check skipped: player event logs do not cover the activity window or have stopped arriving.");
+		return false;
+	}
+
+	// Active forum accounts (alts on one forum account count once) and boss kill mix per guild.
+	auto guilds = query(fmt::format(
+		"SELECT g.id, g.name, g.activity_gate_floor, s.guild_id IS NULL, COALESCE(s.eligible, 0), COALESCE(s.shell_flag, 0), "
+		"COALESCE(act.accounts, 0), COALESCE(k.kills, 0), COALESCE(k.participants, 0), COALESCE(k.host_members, 0), "
+		"EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id) "
+		"FROM guilds g "
+		"LEFT JOIN guild_activity_status s ON s.guild_id = g.id "
+		"LEFT JOIN ("
+		"SELECT gm.guild_id, COUNT(DISTINCT IF(a.forum_id > 0, CONCAT('f', a.forum_id), "
+		"IF(TRIM(COALESCE(a.forum_name, '')) <> '', CONCAT('n', LOWER(TRIM(a.forum_name))), CONCAT('a', a.id)))) AS accounts "
+		"FROM guild_members gm "
+		"JOIN character_data c ON c.id = gm.char_id AND c.is_deleted = 0 AND c.level >= {0} "
+		"JOIN account a ON a.id = c.account_id "
+		"JOIN (SELECT character_id, MIN(day) AS first_day FROM character_activity_daily "
+		"WHERE day >= UNIX_TIMESTAMP() DIV 86400 - {1} GROUP BY character_id) f ON f.character_id = c.id "
+		"JOIN character_activity_daily b ON b.character_id = c.id AND b.day = f.first_day "
+		"LEFT JOIN (SELECT character_id FROM player_event_logs FORCE INDEX (event_created_at) "
+		"WHERE event_type_id IN ({3}) AND created_at >= NOW() - INTERVAL {1} DAY "
+		"GROUP BY character_id HAVING TIMESTAMPDIFF(HOUR, MIN(created_at), MAX(created_at)) >= {4}) ev ON ev.character_id = c.id "
+		"WHERE gm.guild_id > 1 AND c.time_played >= b.time_played + {2} "
+		"AND (c.exp <> b.exp OR c.aa_exp <> b.aa_exp OR c.aa_points_spent <> b.aa_points_spent OR c.level <> b.level OR ev.character_id IS NOT NULL) "
+		"GROUP BY gm.guild_id) act ON act.guild_id = g.id "
+		"LEFT JOIN (SELECT guild_id, COUNT(*) AS kills, SUM(participants) AS participants, SUM(host_members) AS host_members "
+		"FROM guild_instance_boss_kills GROUP BY guild_id) k ON k.guild_id = g.id "
+		"WHERE g.id > 1",
+		GuildActivityMinLevel, GuildActivityWindowDays, GuildActivityMinMinutes,
+		GuildActivityEventTypes, GuildActivityEventMinSpreadHours));
+	if (!guilds.Success()) {
+		return false;
+	}
+
+	const auto now = static_cast<uint32>(time(nullptr));
+	for (auto row : guilds) {
+		const auto guild_id = Strings::ToUnsignedInt(row[0]);
+		const std::string guild_name = row[1] ? row[1] : "";
+		const auto floor = Strings::ToUnsignedInt(row[2]);
+		const bool new_row = Strings::ToUnsignedInt(row[3]) != 0;
+		const bool was_eligible = Strings::ToUnsignedInt(row[4]) != 0;
+		const bool was_shell = Strings::ToUnsignedInt(row[5]) != 0;
+		const auto accounts = Strings::ToUnsignedInt(row[6]);
+		const auto kills = Strings::ToUnsignedInt(row[7]);
+		const auto participants = Strings::ToUnsignedInt(row[8]);
+		const auto host_members = Strings::ToUnsignedInt(row[9]);
+
+		// Server-assigned guilds are staff-run and exempt, as they are from abandonment.
+		const bool server_assigned = Strings::ToUnsignedInt(row[10]) != 0;
+		const bool eligible = accounts >= GuildActivityMinAccounts || now < floor || server_assigned;
+		const bool shell = kills >= GuildShellMinKills && participants > 0 &&
+			static_cast<uint64>(host_members) * 100 < static_cast<uint64>(participants) * GuildShellMinMemberPercent;
+		const bool changed = !new_row && (eligible != was_eligible || shell != was_shell);
+
+		if (!query(fmt::format(
+			"INSERT INTO guild_activity_status (guild_id, active_accounts, eligible, shell_flag, boss_kills, "
+			"boss_participants, boss_host_members, checked_at, changed_at, discord_notice_pending) "
+			"SELECT {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {7}, 0 FROM guilds WHERE id = {0} "
+			"ON DUPLICATE KEY UPDATE active_accounts = {1}, eligible = {2}, shell_flag = {3}, boss_kills = {4}, "
+			"boss_participants = {5}, boss_host_members = {6}, checked_at = {7}, "
+			// Staff get the monthly report instead of a post per change (owner, 2026-12-18).
+			"changed_at = IF({8}, {7}, changed_at), discord_notice_pending = 0",
+			guild_id, accounts, eligible ? 1 : 0, shell ? 1 : 0, kills, participants, host_members, now,
+			changed ? 1 : 0)).Success()) {
+			return false;
+		}
+
+		if (RuleB(Quarm, EnableGuildActivityGate) && !new_row && eligible != was_eligible) {
+			broadcasts.push_back({guild_id, eligible
+				? fmt::format("Druzzil Ro's voice echoes in your mind. 'The thread of {} has grown strong again. Your guild's planar instances are open.'", guild_name)
+				: fmt::format("Druzzil Ro's voice echoes in your mind. 'The thread of {} has grown thin. Your guild's planar instances are sealed until at least {} members on separate accounts, level {} or higher, have each played {} hours and demonstrated activity in the last {} days.'",
+					guild_name, GuildActivityMinAccounts, GuildActivityMinLevel, GuildActivityMinMinutes / 60, GuildActivityWindowDays)});
+		}
+	}
+	if (skip_reason) {
+		skip_reason->clear();
+	}
+	return true;
+}
+
+bool BaseGuildManager::StaffSetGuildAbandonment(uint32 guild_id, uint32 reviewer_character_id,
+	uint32 reviewer_account_id, const std::string& mode, std::string& message)
+{
+	if (!m_db || guild_id <= 1 || guild_id == GUILD_NONE ||
+		(mode != "on" && mode != "off" && mode != "status")) {
+		message = "Invalid guild or abandonment mode.";
+		return false;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction || !StaffReviewerIsAdmin(*m_db, reviewer_character_id, reviewer_account_id)) {
+		message = "Only a GM administrator can manage the guild inactivity timer.";
+		return false;
+	}
+	auto guild = m_db->QueryDatabase(fmt::format(
+		"SELECT g.name, g.abandonment_started_at, EXISTS(SELECT 1 FROM account a WHERE a.force_guild_id = g.id) "
+		"FROM guilds g WHERE g.id = {} FOR UPDATE", guild_id), false);
+	if (!guild.Success() || guild.RowCount() != 1) {
+		message = "Guild could not be found.";
+		return false;
+	}
+	auto row = *guild.begin();
+	const std::string name = row[0];
+	const bool enabled = Strings::ToUnsignedInt(row[1]) != 0;
+	if (Strings::ToUnsignedInt(row[2]) != 0) {
+		message = "Server-assigned guilds are exempt from abandonment.";
+		return false;
+	}
+	if (mode == "status" || (mode == "on" && enabled) || (mode == "off" && !enabled)) {
+		message = fmt::format("The inactivity timer for {} ({}) is {}.", name, guild_id, enabled ? "enabled" : "disabled");
+		return transaction.Commit();
+	}
+	const auto timestamp = mode == "on" ? "UNIX_TIMESTAMP()" : "0";
+	if (!m_db->QueryDatabase(fmt::format(
+			"UPDATE guilds SET abandonment_started_at = {} WHERE id = {}", timestamp, guild_id), false).Success() ||
+		!m_db->QueryDatabase(fmt::format(
+			"DELETE FROM guild_abandonment_notices WHERE guild_id = {}", guild_id), false).Success() ||
+		!transaction.Commit()) {
+		message = "Unable to change the guild inactivity timer.";
+		return false;
+	}
+	message = fmt::format("The inactivity timer for {} ({}) is now {}.", name, guild_id,
+		mode == "on" ? "enabled from today" : "disabled");
+	return true;
+}
+
+bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadcast>& broadcasts)
+{
+	if (!m_db) {
+		return false;
+	}
+	if (!RuleB(Quarm, EnableGuildAutomaticAbandonment)) {
+		return true;
+	}
+	const auto query = [this](const std::string& sql) { return m_db->QueryDatabase(sql, false); };
+	// Inactive days run from the canonical leader's last login; an orphaned guild runs from
+	// when the orphan was first seen. Guild 1 and server-assigned guilds are exempt.
+	// The timer is opt-in. A GM activation establishes the earliest possible start
+	// of the canonical leader's inactivity clock.
+	const std::string clock_sql =
+		"SELECT g.id, g.name, g.leader, COALESCE(c.name, CONCAT('Character ID ', g.leader)), "
+		"GREATEST(COALESCE(IF(c.id IS NULL OR c.is_deleted <> 0, COALESCE(w.first_seen, UNIX_TIMESTAMP()), c.last_login), 0), "
+		"g.abandonment_started_at), "
+		"COALESCE(n.stage, 0), g.abandonment_started_at "
+		"FROM guilds g "
+		"LEFT JOIN character_data c ON c.id = g.leader "
+		"LEFT JOIN guild_orphan_warnings w ON w.guild_id = g.id AND w.leader_id = g.leader AND w.resolved_at IS NULL "
+		"LEFT JOIN guild_abandonment_notices n ON n.guild_id = g.id "
+		"WHERE g.id > 1 AND g.abandonment_started_at > 0 "
+		"AND NOT EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id)";
+	auto guilds = query(clock_sql);
+	if (!guilds.Success()) {
+		return false;
+	}
+
+	const auto now = static_cast<uint32>(time(nullptr));
+	std::vector<uint32> expired;
+	for (auto row : guilds) {
+		const auto guild_id = Strings::ToUnsignedInt(row[0]);
+		const std::string guild_name = row[1] ? row[1] : "";
+		const auto leader_id = Strings::ToUnsignedInt(row[2]);
+		const std::string leader_name = row[3] ? row[3] : "";
+		const auto last_login = Strings::ToUnsignedInt(row[4]);
+		const auto stage = Strings::ToUnsignedInt(row[5]);
+		const auto started_at = Strings::ToUnsignedInt(row[6]);
+		const auto days = last_login != 0 && now > last_login ? (now - last_login) / GuildAbandonmentDay : 0;
+
+		if (days >= GuildAbandonmentDeleteDays) {
+			expired.push_back(guild_id);
+			continue;
+		}
+
+		uint32 new_stage = 0;
+		for (const auto threshold : GuildAbandonmentWarningDays) {
+			if (days >= threshold) {
+				new_stage = threshold;
+			}
+		}
+
+		if (new_stage == 0) {
+			if (stage != 0 && query(fmt::format(
+				"DELETE FROM guild_abandonment_notices WHERE guild_id = {}", guild_id)).RowsAffected() == 1) {
+				broadcasts.push_back({guild_id, fmt::format(
+					"{} has returned. {} is no longer at risk of being disbanded.", leader_name, guild_name)});
+			}
+			continue;
+		}
+		if (new_stage == stage) {
+			continue;
+		}
+		// Record the stage first; broadcast only if this check is the one that moved it.
+		auto moved = query(fmt::format(
+			"INSERT INTO guild_abandonment_notices (guild_id, leader_id, leader_last_login, stage, stage_at, discord_notice_pending) "
+			"SELECT {0}, {1}, {2}, {3}, UNIX_TIMESTAMP(), {4} FROM guilds "
+			"WHERE id = {0} AND abandonment_started_at = {5} "
+			"ON DUPLICATE KEY UPDATE leader_id = VALUES(leader_id), leader_last_login = VALUES(leader_last_login), "
+			"discord_notice_pending = IF(stage <> VALUES(stage), VALUES(discord_notice_pending), discord_notice_pending), "
+			"stage_at = IF(stage <> VALUES(stage), VALUES(stage_at), stage_at), stage = VALUES(stage)",
+			guild_id, leader_id, last_login, new_stage, new_stage == 100 || new_stage == 115 ? 1 : 0, started_at));
+		if (!moved.Success() || moved.RowsAffected() == 0) {
+			continue;
+		}
+		const auto days_left = GuildAbandonmentDeleteDays - new_stage;
+		broadcasts.push_back({guild_id, fmt::format(
+			"Your guild leader {} has not entered Norrath for {} days. If they do not return, or an officer does not "
+			"petition a GM for ownership, {} will be disbanded and all members removed in {} day{}.",
+			leader_name, new_stage, guild_name, days_left, days_left == 1 ? "" : "s")});
+	}
+
+	for (const auto guild_id : expired) {
+		GuildChangeTransaction transaction(*m_db);
+		if (!transaction) {
+			return false;
+		}
+		// Re-check under the lock: the leader may have logged in or been replaced.
+		auto guild = query(fmt::format(
+			"SELECT g.name, g.leader FROM guilds g LEFT JOIN character_data c ON c.id = g.leader "
+			"LEFT JOIN guild_orphan_warnings w ON w.guild_id = g.id AND w.leader_id = g.leader AND w.resolved_at IS NULL "
+			"WHERE g.id = {} AND g.abandonment_started_at > 0 "
+			"AND NOT EXISTS (SELECT 1 FROM rule_values WHERE rule_name = 'Quarm:EnableGuildAutomaticAbandonment' "
+			"AND LOWER(TRIM(rule_value)) IN ('false','0','off','no')) "
+			"AND NOT EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id) "
+			"AND NULLIF(GREATEST(COALESCE(IF(c.id IS NULL OR c.is_deleted <> 0, COALESCE(w.first_seen, UNIX_TIMESTAMP()), "
+			"c.last_login), 0), g.abandonment_started_at), 0) "
+			"<= UNIX_TIMESTAMP() - {} FOR UPDATE", guild_id, GuildAbandonmentDeleteDays * GuildAbandonmentDay));
+		if (!guild.Success() || guild.RowCount() != 1) {
+			continue;
+		}
+		const std::string guild_name = (*guild.begin())[0];
+		const auto old_leader = Strings::ToUnsignedInt((*guild.begin())[1]);
+		const bool saved =
+			query(fmt::format(
+				"UPDATE guild_disband_requests SET status = 'approved', reviewed_at = UNIX_TIMESTAMP(), "
+				"reviewer_character_id = 0, discord_notice_pending = 0 WHERE guild_id = {} AND status = 'pending'",
+				guild_id)).Success() &&
+			DBDeleteGuild(guild_id) &&
+			query(fmt::format(
+				"INSERT INTO guild_staff_actions (guild_id, guild_name, action, old_leader_id, new_leader_id, "
+				"reviewer_character_id, reason, acted_at) VALUES ({}, '{}', 'abandoned', {}, 0, 0, "
+				"'Abandoned: leader inactive {} days', UNIX_TIMESTAMP())",
+				guild_id, m_db->Escape(guild_name), old_leader, GuildAbandonmentDeleteDays)).Success() &&
+			query(fmt::format(
+				"UPDATE guild_orphan_warnings SET resolved_at = UNIX_TIMESTAMP(), discord_notice_pending = 0 "
+				"WHERE guild_id = {} AND resolved_at IS NULL", guild_id)).Success();
+		if (!saved || !transaction.Commit()) {
+			LogError("Could not delete abandoned guild [{}].", guild_id);
+			continue;
+		}
+		LogInfo("Deleted abandoned guild [{}] ({}).", guild_name, guild_id);
+		LocalDeleteGuild(guild_id);
+		SendGuildDelete(guild_id);
+	}
+	return true;
+}
+
+bool BaseGuildManager::SweepDeletedGuildState(const std::set<uint32>& running_guild_ids)
+{
+	if (!m_db) {
+		return false;
+	}
+	const auto cap = RuleI(Guild, MaxGuilds);
+	auto leftovers = m_db->QueryDatabase(fmt::format(
+		"SELECT x.id FROM ("
+		"SELECT zone_guild_id AS id FROM character_corpses WHERE zone_guild_id >= 2 AND zone_guild_id < {0} "
+		"UNION SELECT e_zone_guild_id FROM character_data WHERE e_zone_guild_id >= 2 AND e_zone_guild_id < {0} "
+		"UNION SELECT guild_id FROM respawn_times WHERE guild_id >= 2 AND guild_id < {0} "
+		"UNION SELECT instance_id FROM spawn_condition_values WHERE instance_id >= 2 AND instance_id < {0} "
+		"UNION SELECT zone_guild_id FROM character_corpses_backup WHERE zone_guild_id >= 2 AND zone_guild_id < {0} "
+		"UNION SELECT guild_id FROM guild_activity_status WHERE guild_id >= 2 AND guild_id < {0} "
+		"UNION SELECT guild_id FROM guild_instance_boss_kills WHERE guild_id >= 2 AND guild_id < {0} "
+		"UNION SELECT CAST(value AS UNSIGNED) FROM quest_globals WHERE name LIKE 'time!_guild!_%' ESCAPE '!') x "
+		"WHERE x.id >= 2 AND x.id < {0} AND NOT EXISTS (SELECT 1 FROM guilds g WHERE g.id = x.id) "
+		"AND NOT EXISTS (SELECT 1 FROM guild_creation_requests r WHERE r.pending_guild_id = x.id) "
+		"AND (EXISTS (SELECT 1 FROM guild_staff_actions s WHERE s.guild_id = x.id AND s.action IN ('disband','abandoned')) "
+		"OR EXISTS (SELECT 1 FROM guild_self_service h WHERE h.guild_id = x.id AND h.action = 'disband'))", cap), false);
+	if (!leftovers.Success()) {
+		return false;
+	}
+	for (auto row : leftovers) {
+		const auto guild_id = Strings::ToUnsignedInt(row[0]);
+		if (running_guild_ids.count(guild_id) != 0) {
+			continue; // Its instance is still up; it may still save corpses or timers.
+		}
+		GuildChangeTransaction transaction(*m_db);
+		if (!transaction) {
+			return false;
+		}
+		auto still_free = m_db->QueryDatabase(fmt::format(
+			"SELECT 1 FROM guilds WHERE id = {0} UNION ALL "
+			"SELECT 1 FROM guild_creation_requests WHERE pending_guild_id = {0}", guild_id), false);
+		if (!still_free.Success() || still_free.RowCount() != 0) {
+			continue;
+		}
+		if (!PurgeRetiredGuildNonTransactionalState(*m_db, guild_id) ||
+			!PurgeGuildIdState(*m_db, guild_id) || !transaction.Commit()) {
+			LogError("Could not clear leftover instance state for guild ID [{}].", guild_id);
+			continue;
+		}
+		LogInfo("Cleared leftover instance state for deleted guild ID [{}].", guild_id);
+	}
+	return true;
+}
+
+std::string BaseGuildManager::GetGuildAbandonmentNotice(uint32 guild_id)
+{
+	if (!m_db || guild_id <= 1 || guild_id == GUILD_NONE || !RuleB(Quarm, EnableGuildAutomaticAbandonment)) {
+		return {};
+	}
+	auto notice = m_db->QueryDatabase(fmt::format(
+		"SELECT n.stage, g.name, COALESCE(c.name, CONCAT('Character ID ', g.leader)) "
+		"FROM guild_abandonment_notices n JOIN guilds g ON g.id = n.guild_id "
+		"LEFT JOIN character_data c ON c.id = g.leader "
+		"WHERE n.guild_id = {} AND n.leader_id = g.leader AND g.abandonment_started_at > 0 "
+		"AND (c.id IS NULL OR c.is_deleted <> 0 OR GREATEST(c.last_login, g.abandonment_started_at) = n.leader_last_login) "
+		"AND NOT EXISTS (SELECT 1 FROM account a WHERE a.force_guild_id = g.id)", guild_id), false);
+	if (!notice.Success() || notice.RowCount() != 1) {
+		return {};
+	}
+	auto row = *notice.begin();
+	const auto stage = Strings::ToUnsignedInt(row[0]);
+	const auto days_left = stage < GuildAbandonmentDeleteDays ? GuildAbandonmentDeleteDays - stage : 1;
+	return fmt::format(
+		"Your guild leader {} has not entered Norrath for {} days. If they do not return, or an officer does not "
+		"petition a GM for ownership, {} will be disbanded and all members removed in {} day{}.",
+		row[2], stage, row[1], days_left, days_left == 1 ? "" : "s");
 }
 
 bool BaseGuildManager::RenameGuild(uint32 guild_id, const char* name) {
-	if(!DBRenameGuild(guild_id, name))
-		return(false);
+	if (!m_db || !name || !GuildNameError(*m_db, name).empty() || !DBRenameGuild(guild_id, name)) {
+		return false;
+	}
 
 	SendGuildRefresh(guild_id, true, false, false, false);
 
@@ -434,12 +1953,14 @@ bool BaseGuildManager::SetGuildRank(uint32 charid, uint8 rank) {
 	if(rank > GUILD_MAX_RANK)
 		return(false);
 
-	if(!DBSetGuildRank(charid, rank))
-		return(false);
+	const auto guild_id = GetGuildIDByCharacterID(charid);
+	if (guild_id == GUILD_NONE || !DBSetGuildRank(charid, rank)) {
+		return false;
+	}
 
-	SendCharRefresh(GUILD_NONE, 0, charid);
-
-	return(true);
+	SendCharRefresh(guild_id, guild_id, charid);
+	SendGuildRefresh(guild_id, false, false, true, false);
+	return true;
 }
 
 
@@ -476,9 +1997,7 @@ bool BaseGuildManager::SetPublicNote(uint32 charid, const char *note) {
 	return(true);
 }
 
-uint32 BaseGuildManager::DBCreateGuild(const char* name, uint32 leader) {
-	//first try to find a free ID.
-	uint32 new_id = _GetFreeGuildID();
+uint32 BaseGuildManager::DBCreateGuild(const char* name, uint32 leader, uint32 new_id) {
 	if(new_id == GUILD_NONE)
 		return(GUILD_NONE);
 
@@ -488,8 +2007,17 @@ uint32 BaseGuildManager::DBCreateGuild(const char* name, uint32 leader) {
 
 	//now store the resulting guild setup into the DB.
 	if(!_StoreGuildDB(new_id)) {
-		Log(Logs::Detail, Logs::Guilds, "Error storing new guild. It may have been partially created which may need manual removal.");
-		return(GUILD_NONE);
+		Log(Logs::Detail, Logs::Guilds, "Could not store new guild.");
+		LocalDeleteGuild(new_id);
+		return GUILD_NONE;
+	}
+	// Remember the leader's game account so the guild still has an owner if the
+	// leader character row is ever lost.
+	if (!m_db->QueryDatabase(fmt::format(
+		"UPDATE guilds g JOIN character_data c ON c.id = g.leader "
+		"SET g.leader_account_id = c.account_id WHERE g.id = {}", new_id), false).Success()) {
+		LocalDeleteGuild(new_id);
+		return GUILD_NONE;
 	}
 
 	Log(Logs::Detail, Logs::Guilds, "Created guild %d in the database.", new_id);
@@ -497,36 +2025,20 @@ uint32 BaseGuildManager::DBCreateGuild(const char* name, uint32 leader) {
 	return(new_id);
 }
 
-bool BaseGuildManager::DBDeleteGuild(uint32 guild_id) {
-
-	//remove the local entry
-	std::map<uint32, GuildInfo *>::iterator res;
-	res = m_guilds.find(guild_id);
-	if(res != m_guilds.end()) {
-		delete res->second;
-		m_guilds.erase(res);
+// Every delete path (player disband, staff disband, abandonment) removes all members and
+// frees the ID. Call inside a GuildChangeTransaction.
+bool BaseGuildManager::DBDeleteGuild(uint32 guild_id)
+{
+	// Guild 1 (public PvP) is permanent. No path may delete it.
+	if (guild_id <= 1 || guild_id == GUILD_NONE) {
+		LogError("Refused to delete protected guild ID [{}].", guild_id);
+		return false;
 	}
-
-	if(m_db == nullptr) {
-		Log(Logs::Detail, Logs::Guilds, "Requested to delete guild %d when we have no database object.", guild_id);
-		return(false);
-	}
-
-	//clear out old `guilds` entry
-	std::string query = StringFormat("DELETE FROM guilds WHERE id=%lu", (unsigned long)guild_id);
-	QueryWithLogging(query, "clearing old guild record");
-
-	//clear out old `guild_ranks` entries
-	query = StringFormat("DELETE FROM guild_ranks WHERE guild_id=%lu", (unsigned long)guild_id);
-	QueryWithLogging(query, "clearing old guild_ranks records");
-
-	//clear out people belonging to this guild.
-	query = StringFormat("DELETE FROM guild_members WHERE guild_id=%lu", (unsigned long)guild_id);
-	QueryWithLogging(query, "clearing chars in guild");
-
-	Log(Logs::Detail, Logs::Guilds, "Deleted guild %d from the database.", guild_id);
-
-	return(true);
+	return m_db->QueryDatabase(fmt::format("DELETE FROM guild_members WHERE guild_id = {}", guild_id), false).Success() &&
+		m_db->QueryDatabase(fmt::format("DELETE FROM guild_ranks WHERE guild_id = {}", guild_id), false).Success() &&
+		m_db->QueryDatabase(fmt::format("DELETE FROM guilds WHERE id = {}", guild_id), false).Success() &&
+		m_db->QueryDatabase(fmt::format("DELETE FROM guild_abandonment_notices WHERE guild_id = {}", guild_id), false).Success() &&
+		PurgeGuildIdState(*m_db, guild_id);
 }
 
 bool BaseGuildManager::DBRenameGuild(uint32 guild_id, const char* name) {
@@ -578,7 +2090,10 @@ bool BaseGuildManager::DBSetGuildLeader(uint32 guild_id, uint32 leader) {
 	GuildInfo *info = res->second;
 
 	//insert the new `guilds` entry
-    std::string query = StringFormat("UPDATE guilds SET leader='%d' WHERE id=%d",leader, guild_id);
+	std::string query = StringFormat(
+		"UPDATE guilds g LEFT JOIN character_data c ON c.id = %u "
+		"SET g.leader = %u, g.leader_account_id = COALESCE(c.account_id, g.leader_account_id) WHERE g.id = %u",
+		leader, leader, guild_id);
 	auto results = m_db->QueryDatabase(query);
 
 	if (!results.Success())
@@ -735,37 +2250,95 @@ bool BaseGuildManager::DBSetGuildRaidEnabled(uint32 GuildID, uint8 RaidEnabled)
 	return(true);
 }
 
+// Call inside a GuildChangeTransaction. True (refuse) when charid is the canonical leader
+// of a guild and this write would move them out of it, or leave them below GUILD_LEADER in it.
+// Also true when the check itself fails, so a database error never orphans a guild.
+bool BaseGuildManager::IsProtectedGuildLeaderChange(uint32 charid, uint32 guild_id, uint8 rank)
+{
+	auto led = m_db->QueryDatabase(fmt::format(
+		"SELECT id FROM guilds WHERE leader = {} AND id > 1 AND (id <> {} OR {} <> {}) LIMIT 1 FOR UPDATE",
+		charid, guild_id, rank, GUILD_LEADER), false);
+	if (!led.Success()) {
+		LogError("Could not check guild leadership for character [{}]; membership change refused.", charid);
+		return true;
+	}
+	if (led.RowCount() == 0) {
+		return false;
+	}
+	LogInfo("Refused membership change for character [{}]: leads guild [{}]. A GM must transfer leadership first.",
+		charid, (*led.begin())[0]);
+	return true;
+}
+
 bool BaseGuildManager::DBSetGuild(uint32 charid, uint32 guild_id, uint8 rank) {
 	if(m_db == nullptr) {
 		Log(Logs::Detail, Logs::Guilds, "Requested to set char to guild %d when we have no database object.", guild_id);
 		return(false);
 	}
 
-	std::string query;
+	// Every membership write takes the lifecycle lock and refuses to move or demote a
+	// canonical guild leader. Only StaffSetGuildLeader / StaffDisbandGuild change ownership.
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	if (IsProtectedGuildLeaderChange(charid, guild_id, rank)) {
+		return false;
+	}
 
-	if(guild_id != GUILD_NONE) {
-        query = StringFormat("REPLACE INTO guild_members (char_id,guild_id,`rank`,public_note) VALUES(%d,%d,%d,'')", charid, guild_id, rank);
-        auto results = m_db->QueryDatabase(query);
-
-		if (!results.Success()) {
+	if (guild_id != GUILD_NONE) {
+		const auto membership = m_db->QueryDatabase(fmt::format(
+			"REPLACE INTO guild_members (char_id, guild_id, `rank`, public_note) VALUES ({}, {}, {}, '')",
+			charid, guild_id, rank), false);
+		if (!membership.Success()) {
 			return false;
 		}
 
+		const auto cancelled = m_db->QueryDatabase(fmt::format(
+			"UPDATE guild_creation_requests r CROSS JOIN ("
+			"SELECT COUNT(*) AS total, COALESCE(SUM(character_id = {0}), 0) AS cancelled "
+			"FROM guild_creation_requests WHERE status = 'pending') pending "
+			"SET r.status = 'cancelled', r.reviewed_at = UNIX_TIMESTAMP(), "
+			"r.cancelled_joined_guild_id = {1}, r.discord_notice_pending = 0, r.review_notice_pending = 1, "
+			"r.discord_review_notice_pending = 1, r.discord_pending_count = pending.total - pending.cancelled, "
+			"r.discord_notice_queued_at = CURRENT_TIMESTAMP(6) "
+			"WHERE r.character_id = {0} AND r.status = 'pending'", charid, guild_id), false);
+		if (!cancelled.Success() || !transaction.Commit()) {
+			return false;
+		}
 	} else {
-        query = StringFormat("DELETE FROM guild_members WHERE char_id=%d", charid);
-        auto results = m_db->QueryDatabase(query);
-        if (!results.Success())
-		{
+		const auto results = m_db->QueryDatabase(fmt::format(
+			"DELETE FROM guild_members WHERE char_id = {}", charid), false);
+		if (!results.Success() || !transaction.Commit()) {
 			return false;
 		}
-    }
+	}
 	Log(Logs::Detail, Logs::Guilds, "Set char %d to guild %d and rank %d in the database.", charid, guild_id, rank);
 	return true;
 }
 
 bool BaseGuildManager::DBSetGuildRank(uint32 charid, uint8 rank) {
+	if (!m_db) {
+		return false;
+	}
+	GuildChangeTransaction transaction(*m_db);
+	if (!transaction) {
+		return false;
+	}
+	// The canonical leader keeps GUILD_LEADER in their own guild. DBSetGuildLeader demotes
+	// the old leader only after guilds.leader has moved, so that path still passes.
+	auto membership = m_db->QueryDatabase(fmt::format(
+		"SELECT guild_id FROM guild_members WHERE char_id = {} FOR UPDATE", charid), false);
+	if (!membership.Success()) {
+		return false;
+	}
+	const uint32 guild_id = membership.RowCount() != 0 ?
+		Strings::ToUnsignedInt((*membership.begin())[0]) : GUILD_NONE;
+	if (guild_id != GUILD_NONE && IsProtectedGuildLeaderChange(charid, guild_id, rank)) {
+		return false;
+	}
 	std::string query = StringFormat("UPDATE guild_members SET `rank`=%d WHERE char_id=%d", rank, charid);
-	return(QueryWithLogging(query, "setting a guild member's rank"));
+	return QueryWithLogging(query, "setting a guild member's rank") && transaction.Commit();
 }
 
 bool BaseGuildManager::DBSetBankerFlag(uint32 charid, bool is_banker) {
@@ -1130,7 +2703,7 @@ uint8 BaseGuildManager::GetDisplayedRank(uint32 guild_id, uint8 rank, uint32 cha
 	res = m_guilds.find(guild_id);
 	if(res == m_guilds.end())
 		return(3);	//invalid guild rank
-	if (res->second->ranks[rank].permissions[GUILD_WARPEACE] || res->second->leader_char_id == char_id)
+	if (rank == GUILD_LEADER || res->second->ranks[rank].permissions[GUILD_WARPEACE] || res->second->leader_char_id == char_id)
 		return(2);	//leader rank
 	else if (res->second->ranks[rank].permissions[GUILD_INVITE] || res->second->ranks[rank].permissions[GUILD_REMOVE] || res->second->ranks[rank].permissions[GUILD_MOTD])
 		return(1);	//officer rank

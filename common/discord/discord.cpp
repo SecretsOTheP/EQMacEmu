@@ -9,11 +9,11 @@
 
 constexpr int MAX_RETRIES = 10;
 
-void Discord::SendWebhookMessage(const std::string& message, const std::string& webhook_url)
+bool Discord::SendWebhookMessage(const std::string& message, const std::string& webhook_url)
 {
     // validate
     if (!ValidateWebhookUrl(webhook_url)) {
-        return;
+        return false;
     }
 
     // split
@@ -44,48 +44,48 @@ void Discord::SendWebhookMessage(const std::string& message, const std::string& 
         std::stringstream payload;
         payload << p;
 
-        bool retry = true;
-        int  retries = 0;
-        int  retry_timer = 1000;
-        while (retry) {
-            if (auto res = cli.Post(endpoint, payload.str(), "application/json")) {
-                if (res->status != 200 && res->status != 204) {
-                    LogError("[Discord Client] Code [{}] Error [{}]", res->status, res->body);
-                }
-                if (res->status == 429) {
-                    if (!res->body.empty()) {
-                        std::stringstream ss(res->body);
-                        Json::Value       response;
-
-                        try {
-                            ss >> response;
-                        }
-                        catch (std::exception const& ex) {
-                            LogDiscord("JSON serialization failure [{}] via [{}]", ex.what(), res->body);
-                        }
-
-                        retry_timer = Strings::ToInt(response["retry_after"].asString()) + 500;
-                    }
-
-                    LogDiscord("Rate limited... retrying message in [{}ms]", retry_timer);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(retry_timer + 500));
-                }
-                if (res->status == 204) {
-                    retry = false;
-                }
-                if (retries > MAX_RETRIES) {
-                    LogDiscord("Retries exceeded for message [{}]", message);
-                    retry = false;
-                }
-
-                retries++;
+        for (int attempt = 0; attempt <= MAX_RETRIES; ++attempt) {
+            auto response = cli.Post(endpoint, payload.str(), "application/json");
+            if (!response) {
+                LogDiscord("Discord webhook request ended without a response.");
+                return false;
             }
+            if (response->status == 200 || response->status == 204) {
+                return true;
+            }
+            if (response->status != 429) {
+                LogError("[Discord Client] Code [{}] Error [{}]", response->status, response->body);
+                return false;
+            }
+            if (attempt == MAX_RETRIES) {
+                LogDiscord("Retries exceeded for a Discord webhook message.");
+                return false;
+            }
+
+            // Discord sends retry_after in seconds, which may be fractional.
+            auto retry_delay = std::chrono::milliseconds(1500);
+            if (!response->body.empty()) {
+                std::stringstream body(response->body);
+                Json::Value details;
+                try {
+                    body >> details;
+                    if (details["retry_after"].isNumeric()) {
+                        retry_delay = std::chrono::milliseconds(
+                            static_cast<int64_t>(details["retry_after"].asDouble() * 1000) + 500);
+                    }
+                }
+                catch (const std::exception& ex) {
+                    LogDiscord("Could not parse Discord rate limit response: {}", ex.what());
+                }
+            }
+            std::this_thread::sleep_for(retry_delay);
         }
     }
     catch (std::exception const& ex) {
         LogInfo("Client creation failure [{}]", ex.what());
-        return;
+        return false;
     }
+    return false;
 }
 
 void Discord::SendPlayerEventMessage(

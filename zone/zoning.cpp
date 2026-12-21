@@ -214,10 +214,22 @@ void Client::Handle_OP_ZoneChange(const EQApplicationPacket *app) {
 
 	// The Mac client may return an alias zone ID or omit the guild instance.
 	// For an accepted rez, validate the server-selected corpse destination.
-	if (zone_mode == ZoneSolicited && rez_zone != 0 &&
-		zonesummon_id == rez_zone && zonesummon_guildid == rez_guild) {
+	const bool instance_rez = zone_mode == ZoneSolicited && rez_zone != 0 &&
+		zonesummon_id == rez_zone && zonesummon_guildid == rez_guild;
+	if (instance_rez) {
 		target_zone_id = rez_zone;
 		target_zone_guild_id = rez_guild;
+	}
+
+	if (target_zone_guild_id > 1 && target_zone_guild_id != GUILD_NONE &&
+	    (target_zone_id != zone->GetZoneID() || target_zone_guild_id != zone->GetGuildID()) &&
+	    Admin() < RuleI(GM, MinStatusToZoneAnywhere) &&
+	    Admin() < RuleI(Quarm, MinStatusToZoneIntoAnyGuildZone)) {
+		if (!Raid::CanEnterGuildInstance(*this, target_zone_guild_id, target_zone_id)) {
+			Raid::MessageGuildInstanceEntryDenied(*this, target_zone_guild_id, target_zone_id);
+			SendZoneCancel(zc);
+			return;
+		}
 	}
 
 	/* Check for Valid Zone */
@@ -1362,6 +1374,14 @@ bool Client::CanBeInZone(uint32 zoneid, uint32 guild_id, bool* raid_access_denie
 
 	uint32 target_zone_guild_id = zone->GetGuildID();
 
+	if (zoneid == 0 && target_zone_guild_id > 1 && target_zone_guild_id != GUILD_NONE &&
+	    !Raid::CanUseGuildInstanceOnLogin(CharacterID(), target_zone_guild_id, target_zone_id)) {
+		if (!Raid::MessageGuildInstanceLeaderLevelRequired(*this, target_zone_guild_id, target_zone_id)) {
+			Message(Chat::Red, "You or the host guild are no longer eligible for this guild instance.");
+		}
+		return false;
+	}
+
 	if (zoneid == 0 && target_zone_guild_id == 1) {
 		bool enabled = false;
 		if (!database.GetPVPZoneAccess(target_zone_name, enabled)) {
@@ -1402,7 +1422,7 @@ bool Client::CanBeInZone(uint32 zoneid, uint32 guild_id, bool* raid_access_denie
 					missing_raid_access = true;
 				}
 
-				if (raid && !raid->CanRaidEngageRaidTarget(target_zone_guild_id))
+				if (raid && !Raid::CanEnterGuildInstance(*this, target_zone_guild_id, target_zone_id))
 				{
 					Log(Logs::Detail, Logs::Character, "[CLIENT] Character does not meet guild id requirement and is in an ineligible raid force (%d / %d) ", GuildID(), target_zone_guild_id);
 					if (!can_recover_raid_access) return false;
@@ -1488,8 +1508,7 @@ bool Client::CheckZoneAccessWithGrace()
 
 	if (allowed && planar && !staff && pop_raid_willing_combat_recheck &&
 		RuleB(Quarm, AllowGuildInstanceBoot) && zone->GetGuildID() != GUILD_NONE && zone->GetGuildID() != 1) {
-		auto* raid = GetRaid();
-		if (!raid || !raid->CanRaidEngageRaidTarget(zone->GetGuildID())) {
+		if (!Raid::CanEnterGuildInstance(*this, zone->GetGuildID(), zone->GetZoneID())) {
 			allowed = false;
 			raid_access_denied = true;
 		} else {
@@ -1497,9 +1516,26 @@ bool Client::CheckZoneAccessWithGrace()
 		}
 	}
 
-	const bool monitor = planar && !staff &&
+	// Activity may change while a fully flagged member is idle in their own instance.
+	// Keep the existing access timer armed so a newly sealed guild gets the same grace.
+	const bool activity_monitored = zone && !staff && RuleB(Quarm, AllowGuildInstanceBoot) &&
+		zone->GetGuildID() > 1 && zone->GetGuildID() != GUILD_NONE;
+	bool activity_denied = false;
+	if (RuleB(Quarm, EnableGuildActivityGate) && activity_monitored && (allowed || raid_access_denied)) {
+		auto activity = database.QueryDatabase(fmt::format(
+			"SELECT COALESCE(s.eligible, 0) OR EXISTS (SELECT 1 FROM account a WHERE a.force_guild_id = g.id) "
+			"FROM guilds g LEFT JOIN guild_activity_status s ON s.guild_id = g.id WHERE g.id = {}",
+			zone->GetGuildID()), false);
+		if (activity.Success() && (activity.RowCount() == 0 || Strings::ToUnsignedInt((*activity.begin())[0]) == 0)) {
+			allowed = false;
+			raid_access_denied = true;
+			activity_denied = true;
+		}
+	}
+
+	const bool monitor = activity_monitored || (planar && !staff &&
 		((pop_raid_willing_flag_required && !HasZoneFlag(zone->GetZoneID())) ||
-		 raid_access_denied || pop_raid_willing_combat_recheck);
+		 raid_access_denied || pop_raid_willing_combat_recheck));
 	if (monitor) {
 		if (!pop_raid_willing_check_timer.Enabled()) pop_raid_willing_check_timer.Start(5000);
 	} else {
@@ -1514,7 +1550,7 @@ bool Client::CheckZoneAccessWithGrace()
 		pop_raid_willing_combat_recheck = false;
 		return true;
 	}
-	if (!planar || !raid_access_denied || staff) {
+	if ((!planar && !activity_denied) || !raid_access_denied || staff) {
 		// Level, expansion, mule and PvP restrictions are not covered by this grace.
 		return false;
 	}

@@ -21,6 +21,8 @@
 #include "../common/types.h"
 #include "groups.h"
 
+#include <vector>
+
 class Client;
 class EQApplicationPacket;
 class Mob;
@@ -81,8 +83,6 @@ public:
 	void SetRaidLeader(const char *wasLead, const char *name);
 	uint32 GetLeaderGuildID();
 
-	inline bool GetEngageCachedResult() { return raid_engage_check_result;	}
-
 	bool	Process();
 	bool	IsRaid() { return true; }
 
@@ -106,7 +106,15 @@ public:
 	uint32	GetPresentMembersFromGuildID(uint32 guild_id);
 	bool	MeetsFlagRequirement(uint32 zone_id, uint8 required_percent);
 	bool	IsGuildOfficerInRaidOfGuild(uint32 guild_id);
-	bool	CanRaidEngageRaidTarget(uint32 guild_id);
+	static constexpr uint8 GuildInstancePlayerMinLevel = 46;
+	static constexpr uint8 GuildInstanceLeaderMinLevel = 46;
+	static bool MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_id, uint32 zone_id);
+	static bool IsTimekeeperManagedInstance(uint32 zone_id);
+	static bool CanEnterGuildInstance(Client& client, uint32 guild_id, uint32 zone_id);
+	static void MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint32 zone_id);
+	static bool CanUseGuildInstanceOnLogin(uint32 character_id, uint32 guild_id, uint32 zone_id);
+	static bool IsGuildMembersOnlyInstance(uint32 guild_id, uint32 zone_id);
+	bool	CanRaidEngageRaidTarget(uint32 guild_id, uint32 instance_zone_id = 0, uint32 character_id = 0);
 	uint32	GetHighestLevel();
 	uint32	GetHighestLevel2();
 	uint32	GetLowestLevel();
@@ -194,7 +202,10 @@ protected:
 	uint32 LootType;
 	bool disbandCheck;
 	bool forceDisband;
-	bool raid_engage_check_result;
+	uint32 guild_online_checked_at = 0;
+	uint32 guild_online_checked_for = 0;
+	bool guild_online_eligible = false;
+	std::vector<uint32> guild_online_eligible_characters;
 };
 
 

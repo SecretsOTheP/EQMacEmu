@@ -6,6 +6,7 @@
 #include "client.h"
 #include "guild_mgr.h"
 #include "lua_client.h"
+#include "raids.h"
 #include "lua_npc.h"
 #include "lua_item.h"
 #include "lua_iteminst.h"
@@ -945,6 +946,11 @@ bool Lua_Client::CanRaidWillIntoPopZone(int zone_id) {
 	return self->CanRaidWillIntoPopZone(zone_id);
 }
 
+void Lua_Client::MessageGuildInstanceEntryDenied(uint32 guild_id, uint32 zone_id) {
+	Lua_Safe_Call_Void();
+	Raid::MessageGuildInstanceEntryDenied(*self, guild_id, zone_id);
+}
+
 void Lua_Client::SendZoneFlagInfo(Lua_Client to) {
 	Lua_Safe_Call_Void();
 	self->SendZoneFlagInfo(to);
@@ -1652,6 +1658,7 @@ luabind::scope lua_register_client() {
 		.def("ClearZoneFlag", (void(Lua_Client::*)(int))&Lua_Client::ClearZoneFlag)
 		.def("HasZoneFlag", (bool(Lua_Client::*)(int))&Lua_Client::HasZoneFlag)
 		.def("CanRaidWillIntoPopZone", (bool(Lua_Client::*)(int))&Lua_Client::CanRaidWillIntoPopZone)
+		.def("MessageGuildInstanceEntryDenied", &Lua_Client::MessageGuildInstanceEntryDenied)
 		.def("SendZoneFlagInfo", (void(Lua_Client::*)(Lua_Client))&Lua_Client::SendZoneFlagInfo)
 		.def("SetAATitle", (void(Lua_Client::*)(const char *))&Lua_Client::SetAATitle)
 		.def("GetClientVersion", (int(Lua_Client::*)(void))&Lua_Client::GetClientVersion)
