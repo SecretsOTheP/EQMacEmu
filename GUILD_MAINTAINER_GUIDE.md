@@ -1,4 +1,4 @@
-# Project Quarm January — maintainer quick reference
+# Guild management — maintainer quick reference
 
 Audience: maintainers and reviewers working on Project Quarm. The server owner decides policy. Values below describe the guild change set; review them against the current branch.
 
@@ -19,7 +19,7 @@ Audience: maintainers and reviewers working on Project Quarm. The server owner d
 | Creation/disband cooldown | 7 days | `Quarm:GuildSelfServiceCooldownDays`. |
 | Rejected request cooldown | 24 hours | `Quarm:GuildCreationRejectionCooldownHours`. |
 | Request review window | 7 days | `Quarm:GuildRequestReviewWindowDays`; also governs disband request expiry. |
-| Guild ID cap | `Guild:MaxGuilds = 300` in January | Existing DB rule; allocator `BaseGuildManager::_GetFreeGuildID`. Ordinary IDs are 2–299. ID 1 is reserved. No hardcoded cap change needed. |
+| Guild ID cap | Configurable `Guild:MaxGuilds` | Existing DB rule; allocator `BaseGuildManager::_GetFreeGuildID`. Ordinary IDs run from 2 through the configured cap minus one. ID 1 is reserved. |
 | Capacity alert | 25 or fewer real available IDs; report changed count only | `GuildSlotWarningThreshold`, `QueueGuildSlotWarning`, `CheckGuildCapacity` in guild_base.cpp; `SendGuildSlotWarnings` in discord_manager.cpp. |
 | Abandonment | Off by default; GM opt-in for a specific guild | `guilds.abandonment_started_at` default 0; `StaffSetGuildAbandonment`, `CheckGuildAbandonment`, `GetGuildAbandonmentNotice`. |
 | Armed timer | 120 days; delete on day 121 | `Quarm:GuildAbandonmentDays`; warnings shift relative to the configured duration. Staff alerts at the first and final-week stages. |
