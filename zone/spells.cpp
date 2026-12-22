@@ -2205,6 +2205,7 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 				{20898, 3861, 30}, // Symbol of the Planemasters
 				{26774, 1463, 30}, // Gloves of the Crimson Sigil
 				{28975, 1461, 30}, // Orb of the Sky
+				{10948, 3864, 30}, // Timestone Adorned Ring
 				{26574, 2939, 15}, // Shadowsong Cloak
 				{8215, 2938, 15}, // Voice of the Serpent
 			};
