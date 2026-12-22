@@ -42,6 +42,8 @@
 #endif
 
 #include "database.h"
+#include "guild_lifecycle_lock.h"
+#include "name_filter.h"
 #include "eq_packet_structs.h"
 #include "extprofile.h"
 #include "strings.h"
@@ -412,6 +414,13 @@ bool Database::ReserveName(uint32 account_id, char* name) {
 }
 
 bool Database::MarkCharacterDeleted(char *name) {
+	if (!name || !name[0]) {
+		return false;
+	}
+	GuildLifecycleLock lock(*this);
+	if (!lock) {
+		return false;
+	}
 
 	std::string unix_timestamp_name = Strings::Escape(name);
 
@@ -419,7 +428,10 @@ bool Database::MarkCharacterDeleted(char *name) {
 
 	unix_timestamp_name += std::to_string(current_time);
 
-	std::string query = StringFormat("UPDATE character_data SET is_deleted = 1, name='%s' where name='%s'", unix_timestamp_name.c_str(), Strings::Escape(name).c_str());
+	std::string query = fmt::format(
+		"UPDATE character_data c LEFT JOIN guilds g ON g.leader = c.id AND g.id > 1 "
+		"SET c.is_deleted = 1, c.name = '{}' WHERE c.name = '{}' AND g.id IS NULL",
+		unix_timestamp_name, Strings::Escape(name));
 
 	auto results = QueryDatabase(query);
 
@@ -526,10 +538,19 @@ bool Database::DeleteCharacter(char *name) {
 	}
 	LogInfo("Database::DeleteCharacter name [{}]", name);
 
-	/* Get id from character_data before deleting record so we can clean up the rest of the tables */
-	std::string query = StringFormat("SELECT `id` from `character_data` WHERE `name` = '%s'", name);
+	// Keep the leadership check and permanent deletion serialized with guild changes.
+	GuildLifecycleLock lock(*this);
+	if (!lock) {
+		return false;
+	}
+	std::string query = fmt::format(
+		"SELECT c.id FROM character_data c LEFT JOIN guilds g ON g.leader = c.id AND g.id > 1 "
+		"WHERE c.name = '{}' AND g.id IS NULL", Strings::Escape(name));
 	auto results = QueryDatabase(query);
-	for (auto row = results.begin(); row != results.end(); ++row) { charid = atoi(row[0]); }
+	if (!results.Success() || results.RowCount() != 1) {
+		return false;
+	}
+	charid = Strings::ToUnsignedInt((*results.begin())[0]);
 	if (charid <= 0){ 
 		LogError("Database::DeleteCharacter :: Character ({}) not found, stopping delete...", name);
 		return false; 
@@ -1403,7 +1424,7 @@ bool Database::CheckNameFilter(const char* name, bool surname) {
 	}
 	else {
 		// The minimum 4 is enforced by the client.
-		if (!name || strlen(name) < 4 || strlen(name) > 15) {
+		if (!name || strlen(name) < 4 || strlen(name) > NameFilter::MaxCharacterNameLength) {
 			return false;
 		}
 	}
@@ -1455,28 +1476,37 @@ bool Database::CheckNameFilter(const char* name, bool surname) {
 		}
 	}
 
-	// Rule 4: Check against restricted names in the database.
-	std::string query("SELECT name FROM name_filter");
-	auto results = QueryDatabase(query);
+	// Keep the character-name path's existing behavior on a database error.
+	return NameFilter::CheckBlockedNames(*this, str_name).value_or(true);
+}
 
-	// If the database query fails, default to true (based on original behavior).
-	if (!results.Success())
-	{
-		return true;
+std::optional<bool> NameFilter::CheckBlockedNames(Database& database, std::string_view name,
+                                                  bool ignore_word_separators)
+{
+	auto results = database.QueryDatabase("SELECT name FROM name_filter");
+	if (!results.Success()) {
+		return std::nullopt;
 	}
 
-	// Compare each restricted name from the database to the input name.
-	for (auto row = results.begin(); row != results.end(); ++row)
-	{
-		std::string current_row = row[0];
-		for (size_t x = 0; x < current_row.size(); ++x)
-			current_row[x] = tolower(current_row[x]);
-
-		if (str_name.find(current_row) != std::string::npos)
+	const auto without_separators = [](std::string value) {
+		value.erase(std::remove_if(value.begin(), value.end(),
+			[](char ch) { return ch == ' ' || ch == '-'; }), value.end());
+		return value;
+	};
+	const auto lower_name = Strings::ToLower(std::string(name));
+	const auto compact_name = ignore_word_separators ? without_separators(lower_name) : std::string();
+	for (auto row : results) {
+		const auto blocked = Strings::ToLower(row[0]);
+		if (lower_name.find(blocked) != std::string::npos) {
 			return false;
+		}
+		if (ignore_word_separators) {
+			const auto compact_blocked = without_separators(blocked);
+			if (!compact_blocked.empty() && compact_name.find(compact_blocked) != std::string::npos) {
+				return false;
+			}
+		}
 	}
-
-	// If the name has passed all the checks, return true.
 	return true;
 }
 

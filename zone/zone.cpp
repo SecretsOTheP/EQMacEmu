@@ -2123,9 +2123,9 @@ void Zone::SetGuildInstanceRespawnsEnabled(uint32 target_guild_id, bool enabled,
 		}
 	}
 
-	// A Timekeeper mode change clears occupied PoP instances so everyone
-	// re-enters under the new rules. Restore also removes outsider guests.
-	if ((!enabled && !evict_on_change) || GetZoneExpansion() != PlanesEQ ||
+	// A Timekeeper mode change sends occupants back to Tranquility.
+	// A settings refresh only synchronizes the respawn mode.
+	if (!evict_on_change || GetZoneExpansion() != PlanesEQ ||
 		GetZoneID() == Zones::POTIMEA || GetZoneID() == Zones::POTIMEB) {
 		return;
 	}
@@ -2136,9 +2136,6 @@ void Zone::SetGuildInstanceRespawnsEnabled(uint32 target_guild_id, bool enabled,
 	for (auto* client : clients) {
 		if (!client || client->Admin() >= RuleI(GM, MinStatusToZoneAnywhere) ||
 			client->Admin() >= RuleI(Quarm, MinStatusToZoneIntoAnyGuildZone)) {
-			continue;
-		}
-		if (!evict_on_change && (!enabled || client->GuildID() == target_guild_id)) {
 			continue;
 		}
 		if (client->GuildID() == target_guild_id) {
@@ -3382,11 +3379,13 @@ bool Zone::CanClientEngage(Client* initiator, Mob* target)
 	if (GetGuildID() == 1)
 		return true;
 
-	Raid* raid = initiator->GetRaid();
-	if (!raid)
-		return false;
-
-	return raid->GetEngageCachedResult();
+	if (GetZoneID() == Zones::POTIMEA || GetZoneID() == Zones::POTIMEB) {
+		Raid* raid = initiator->GetRaid();
+		if (!raid)
+			return false;
+		return raid->CanEngageTimeGuild(GetGuildID());
+	}
+	return Raid::CanEnterGuildInstance(*initiator, GetGuildID(), GetZoneID());
 }
 
 bool Zone::CanDoCombat(Mob* current, Mob* other, bool process)

@@ -21,10 +21,12 @@
 #include "../common/zone_store.h"
 
 #include "client.h"
+#include "corpse.h"
 #include "entity.h"
 #include "guild_mgr.h"
 #include "worldserver.h"
 #include "zonedb.h"
+#include "zone.h"
 
 ZoneGuildManager guild_mgr;
 
@@ -401,6 +403,7 @@ void ZoneGuildManager::ProcessWorldPacket(ServerPacket *pack) {
 		if(c != nullptr) {
 			//this reloads the char's guild info from the database and sends appearance updates
 			c->RefreshGuildInfo();
+			c->SendGuildCreationReviewNotices();
 		}
 
 		if(c != nullptr && s->guild_id != GUILD_NONE) {
@@ -421,6 +424,35 @@ void ZoneGuildManager::ProcessWorldPacket(ServerPacket *pack) {
 
 		//clear all the guild tags.
 		entity_list.RefreshAllGuildInfo(s->guild_id);
+
+		// Close corpse loot windows before queuing the transfer to the public zone.
+		if (zone && zone->IsLoaded() && zone->GetGuildID() == s->guild_id && s->guild_id > 1 && s->guild_id != GUILD_NONE) {
+			std::list<Corpse*> corpses;
+			entity_list.GetCorpseList(corpses);
+			for (auto* corpse : corpses) {
+				if (corpse && corpse->IsPlayerCorpse()) {
+					corpse->EvacuateFromGuildInstance();
+				}
+			}
+
+			std::list<Client*> clients;
+			entity_list.GetClientList(clients);
+			for (auto* client : clients) {
+				if (!client) {
+					continue;
+				}
+				// A same-zone transfer must not carry a target from the unloaded instance.
+				if (auto* target = client->GetTarget()) {
+					target->IsTargeted(-1);
+					client->SetTarget(nullptr);
+				}
+				client->SendTargetCommand(0);
+				client->Message(Chat::Red, "This guild has been disbanded. Druzzil Ro returns you to the open world.");
+				client->MovePCGuildID(zone->GetZoneID(), GUILD_NONE, client->GetX(), client->GetY(), client->GetZ(),
+					client->GetHeading(), 0, ZoneSolicited);
+			}
+			zone->StartShutdownTimer(60000);
+		}
 
 		//remove the guild data from the local guild manager
 		guild_mgr.LocalDeleteGuild(s->guild_id);
@@ -567,7 +599,7 @@ GuildApproval::GuildApproval(const char* guildname, Client* owner,uint32 id)
 	this->owner = owner;
 	this->refid = id;
 	if(owner)
-		owner->Message(Chat::White,"You can now start getting your guild approved, tell your %i members to #guildapprove %i, you have 30 minutes to create your guild.",tmp,GetID());
+		owner->Message(Chat::White,"You can now start getting your guild approved, tell your %i members to #guildendorse %i, you have 30 minutes to create your guild.",tmp,GetID());
 	for(int i=0;i<tmp;i++)
 		members[i] = 0;
 }
@@ -631,6 +663,11 @@ void GuildApproval::GuildApproved()
 	database.GetVariable("GuildCreation", founders);
 	uint8 tmp = atoi(founders.c_str());
 	uint32 tmpeq = guild_mgr.CreateGuild(guild, owner->CharacterID());
+	if (tmpeq == GUILD_NONE) {
+		owner->Message(Chat::Red, "Guild creation failed. Please check the name and try again.");
+		owner = nullptr;
+		return;
+	}
 	guild_mgr.SetGuild(owner->CharacterID(),tmpeq,2);
 	owner->SendAppearancePacket(AppearanceType::GuildID,true,false);
 	for(int i=0;i<tmp;i++)

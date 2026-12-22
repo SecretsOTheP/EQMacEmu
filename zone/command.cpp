@@ -217,13 +217,20 @@ int command_init(void)
 		command_add("givemoney", "[pp] [gp] [sp] [cp] - Gives specified amount of money to the target player.", AccountStatus::GMLeadAdmin, command_givemoney) ||
 		command_add("glory", "Shows your current Rallosian Glory rank and Guild 1 experience bonus.", AccountStatus::Player, command_glory) ||
 		command_add("instancespawn", "Enable or disable Timekeeper controls.", AccountStatus::GMAdmin, command_instancespawn) ||
+		command_add("lootlock", "[on|off] - Enable or suspend raid loot lockout enforcement realm-wide (GM 100+).", AccountStatus::GMAdmin, command_lootlock) ||
 		command_add("giveplayerfaction", "[factionid] [factionvalue] - Gives the target player faction with the given faction. (Acts as a hit).", AccountStatus::GMMgmt, command_giveplayerfaction) ||
 		command_add("gmdamage", "[amount] [skipaggro] - Damage your target. Skips most combat checks, including invul.", AccountStatus::QuestMaster, command_gmdamage) ||
 		command_add("goto", "[x] [y] [z] - Teleport to the provided coordinates or to your target.", AccountStatus::ApprenticeGuide, command_goto) ||
 		command_add("grid", "[add/delete] [grid_num] [wandertype] [pausetype] - Create/delete a wandering grid.", AccountStatus::GMImpossible, command_grid) ||
 		command_add("gridrecord", "[start|stop|addwp] - Record a grid using start, stop and use AddWp to add a waypoint to the grid in question.", 170, command_gridrecord) ||
 		command_add("guild", "Guild manipulation commands. Use argument help for more info.", AccountStatus::EQSupport, command_guild) ||
-		command_add("guildapprove", "[guildapproveid] - Approve a guild with specified ID (guild creator receives the id).", AccountStatus::EQSupport, command_guildapprove) ||
+		command_add("guildapprove", "[request ID] [guild ID] - Approve a pending guild creation request.", AccountStatus::GMAdmin, command_guildapprove) ||
+		command_add("guildendorse", "[endorsement ID] - Endorse a legacy guild creation request.", AccountStatus::EQSupport, command_guildendorse) ||
+		command_add("guildform", "[guild name] - See the rules or submit a guild creation request.", AccountStatus::Player, command_guildform) ||
+		command_add("guildpending", "List all pending guild creation requests.", AccountStatus::GMAdmin, command_guildpending) ||
+		command_add("guildreject", "[request ID] [guild ID] - Reject a pending guild creation request.", AccountStatus::GMAdmin, command_guildreject) ||
+		command_add("guilddisband", "confirm - Queue a guild disband request.", AccountStatus::Player, command_guilddisband) ||
+		command_add("guilddisbandreview", "list | approve [request ID] | reject [request ID]", AccountStatus::GMAdmin, command_guilddisbandreview) ||
 		command_add("guildcreate", "[guildname] - Creates an approval setup for guild name specified.", AccountStatus::EQSupport, command_guildcreate) ||
 		command_add("guildlist", "[guildapproveid] - Lists character names who have approved the guild specified by the approve id.", AccountStatus::EQSupport, command_guildlist) ||
 
@@ -998,6 +1005,7 @@ void command_clearsaylink(Client *c, const Seperator *sep) {
 #include "gm_commands/guild.cpp"
 #include "gm_commands/guildapprove.cpp"
 #include "gm_commands/guildcreate.cpp"
+#include "gm_commands/guild_self_service.cpp"
 #include "gm_commands/guildlist.cpp"
 #include "gm_commands/hair.cpp"
 #include "gm_commands/haircolor.cpp"

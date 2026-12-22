@@ -18,6 +18,7 @@
 #include "../common/global_define.h"
 #include "../common/eqemu_logsys.h"
 #include "masterentity.h"
+#include "corpse.h"
 #include "../common/packet_functions.h"
 #include "../common/packet_dump.h"
 #include "../common/strings.h"
@@ -109,20 +110,22 @@ Group::~Group()
 
 }
 
-void Group::SplitMoney(uint32 copper, uint32 silver, uint32 gold, uint32 platinum, Client *splitter, bool share) {
+void Group::SplitMoney(uint32 copper, uint32 silver, uint32 gold, uint32 platinum, Client *splitter, bool share, const Corpse* corpse) {
 	if (!copper && !silver && !gold && !platinum) {
 		return;
 	}
 
+	Client* recipients[MAX_GROUP_MEMBERS];
 	uint8 split_count = 0;
-
-	for (uint32 i = 0; i < MAX_GROUP_MEMBERS; i++) {
-		if (members[i] && members[i]->IsClient()) {
-			if (share && members[i]->CastToClient()->IsSelfFoundAny()) {
-				continue; // SF players can't receive manual /split
-			}
-			split_count++;
+	for (auto* member : members) {
+		if (!member || !member->IsClient()) {
+			continue;
 		}
+		auto* client = member->CastToClient();
+		if ((share && client->IsSelfFoundAny()) || (corpse && corpse->IsLootLockoutDenied(client, false))) {
+			continue;
+		}
+		recipients[split_count++] = client;
 	}
 
 	if (!split_count) {
@@ -141,58 +144,51 @@ void Group::SplitMoney(uint32 copper, uint32 silver, uint32 gold, uint32 platinu
 	
 	int random_member = zone->random.Int(0, split_count - 1);
 
-	// Loop through the group members to split the coins.
-	for (uint32 i = 0; i < MAX_GROUP_MEMBERS; i++) {
-		if (members[i] && members[i]->IsClient()) { // If Group Member is Client
-			if (share && members[i]->CastToClient()->IsSelfFoundAny()) {
-				continue; // SF players can't receive manual /split
-			}
-			Client* member_client = members[i]->CastToClient();
+	for (uint8 i = 0; i < split_count; ++i) {
+		auto* member_client = recipients[i];
+		uint32 receive_copper = copper_split;
+		uint32 receive_silver = silver_split;
+		uint32 receive_gold = gold_split;
+		uint32 receive_platinum = platinum_split;
 
-			uint32 receive_copper = copper_split;
-			uint32 receive_silver = silver_split;
-			uint32 receive_gold = gold_split;
-			uint32 receive_platinum = platinum_split;
+		// if /split is used then splitter gets the remainder + split.
+		// if /autosplit is used then random players in the group will get the remainder + split.
+		if(share ? member_client == splitter : random_member == 0) {
+			receive_copper += copper_remainder;
+			receive_silver += silver_remainder;
+			receive_gold += gold_remainder;
+			receive_platinum += platinum_remainder;
+		}
+		random_member--;
 
-			// if /split is used then splitter gets the remainder + split.
-			// if /autosplit is used then random players in the group will get the remainder + split.
-			if(share ? member_client == splitter : random_member == 0) {
-				receive_copper += copper_remainder;
-				receive_silver += silver_remainder;
-				receive_gold += gold_remainder;
-				receive_platinum += platinum_remainder;
-			}
-			random_member--;
+		// the group member other than the character doing the /split only gets this message "(splitter) shares the money with the group"
+		if (share && member_client != splitter) {
+			member_client->Message_StringID(Chat::Green, StringID::SHARE_MONEY, splitter->GetCleanName());
+		}
 
-			// the group member other than the character doing the /split only gets this message "(splitter) shares the money with the group"
-			if (share && member_client != splitter) {
-				member_client->Message_StringID(Chat::Green, StringID::SHARE_MONEY, splitter->GetCleanName());
-			}
+		// Check if there are any coins to add to the player's purse.
+		if (receive_copper || receive_silver || receive_gold || receive_platinum) {
+			member_client->AddMoneyToPP(receive_copper, receive_silver, receive_gold, receive_platinum, true);
+			member_client->Message_StringID(Chat::Green, StringID::YOU_RECEIVE_AS_SPLIT, Strings::Money(receive_platinum, receive_gold, receive_silver, receive_copper).c_str());
+		}
 
-			// Check if there are any coins to add to the player's purse.
-			if (receive_copper || receive_silver || receive_gold || receive_platinum) {
-				member_client->AddMoneyToPP(receive_copper, receive_silver, receive_gold, receive_platinum, true);
-				member_client->Message_StringID(Chat::Green, StringID::YOU_RECEIVE_AS_SPLIT, Strings::Money(receive_platinum, receive_gold, receive_silver, receive_copper).c_str());
-			}
+		// If logging of player money transactions is enabled, record the transaction.
+		if (player_event_logs.IsEventEnabled(PlayerEvent::SPLIT_MONEY)) {
+			auto e = PlayerEvent::SplitMoneyEvent{
+				.copper = receive_copper,
+				.silver = receive_silver,
+				.gold = receive_gold,
+				.platinum = receive_platinum,
+				.player_money_balance = member_client->GetCarriedMoney(),
+			};
+			RecordPlayerEventLogWithClient(member_client, PlayerEvent::SPLIT_MONEY, e);
+		}
 
-			// If logging of player money transactions is enabled, record the transaction.
-			if (player_event_logs.IsEventEnabled(PlayerEvent::SPLIT_MONEY)) {
-				auto e = PlayerEvent::SplitMoneyEvent{
-					.copper = receive_copper,
-					.silver = receive_silver,
-					.gold = receive_gold,
-					.platinum = receive_platinum,
-					.player_money_balance = member_client->GetCarriedMoney(),
-				};
-				RecordPlayerEventLogWithClient(member_client, PlayerEvent::SPLIT_MONEY, e);
-			}
-
-			if (RuleB(QueryServ, PlayerLogMoneyTransactions))
-			{
-				uint32 fromid = splitter ? splitter->CharacterID() : 0;
-				uint32 copper = (platinum_split * 1000) + (gold_split * 100) + (silver_split * 10) + copper_split;
-				QServ->QSCoinMove(fromid, members[i]->CastToClient()->CharacterID(), 0, 100, copper);
-			}
+		if (RuleB(QueryServ, PlayerLogMoneyTransactions))
+		{
+			uint32 fromid = splitter ? splitter->CharacterID() : 0;
+			uint32 copper = (platinum_split * 1000) + (gold_split * 100) + (silver_split * 10) + copper_split;
+			QServ->QSCoinMove(fromid, member_client->CharacterID(), 0, 100, copper);
 		}
 	}
 }

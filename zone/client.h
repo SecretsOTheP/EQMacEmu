@@ -795,6 +795,7 @@ public:
 	void	SendGuildList();
 	void	SendPlayerGuild();
 	void	RefreshGuildInfo();
+	void	SendGuildCreationReviewNotices();
 	std::string GetGuildName();
 
 	uint8 GetClientMaxLevel() const { return client_max_level; }

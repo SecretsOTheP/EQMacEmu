@@ -162,6 +162,94 @@ void Client::RefreshGuildInfo()
 	SendGuildSpawnAppearance();
 }
 
+void Client::SendGuildCreationReviewNotices()
+{
+	if (!Connected()) {
+		return;
+	}
+	guild_mgr.ExpirePendingGuildRequests();
+
+	if (Admin() >= AccountStatus::GMAdmin) {
+		auto pending = database.QueryDatabase(
+			std::string("SELECT COUNT(*) FROM guild_creation_requests WHERE status = 'pending'"), false);
+		if (pending.Success() && pending.RowCount() == 1) {
+			const auto count = Strings::ToUnsignedInt((*pending.begin())[0]);
+			if (count > 0) {
+				Message(Chat::Yellow, "[Guild Review] Pending guild creation requests: %u. Use #guildpending.", count);
+			}
+		}
+	}
+
+	// Repeat on zone-in for members who missed the warning broadcast.
+	if (IsInAGuild()) {
+		const auto abandonment = guild_mgr.GetGuildAbandonmentNotice(GuildID());
+		if (!abandonment.empty()) {
+			Message(Chat::Red, "%s", abandonment.c_str());
+		}
+	}
+
+	auto notices = database.QueryDatabase(fmt::format(
+		"SELECT id, guild_name, guild_id, status FROM guild_creation_requests "
+		"WHERE account_id = {0} AND review_notice_pending = 1 "
+		"AND (status = 'expired' OR character_id = {1}) ORDER BY id", AccountID(), CharacterID()), false);
+	if (!notices.Success()) {
+		return;
+	}
+
+	for (auto row : notices) {
+		auto claimed = database.QueryDatabase(fmt::format(
+			"UPDATE guild_creation_requests SET review_notice_pending = 0 "
+			"WHERE id = {} AND account_id = {} AND review_notice_pending = 1", row[0], AccountID()), false);
+		if (!claimed.Success() || claimed.RowsAffected() != 1) {
+			continue;
+		}
+		if (Strings::EqualFold(row[3], "approved")) {
+			Message(Chat::Yellow, "Your guild request for '%s' was approved. Guild ID: %s.", row[1], row[2]);
+		} else if (Strings::EqualFold(row[3], "expired")) {
+			Message(Chat::Yellow, "Your guild creation request #%s for '%s' expired without GM review. You may submit a new request.", row[0], row[1]);
+		} else if (Strings::EqualFold(row[3], "cancelled")) {
+			Message(Chat::Yellow, "Your guild creation request #%s for '%s' was cancelled because you joined a guild.", row[0], row[1]);
+		} else {
+			Message(Chat::Yellow, "Your guild request for '%s' was rejected.", row[1]);
+		}
+	}
+
+	auto disbands = database.QueryDatabase(fmt::format(
+		"SELECT r.id, r.guild_id, COALESCE(g.name, CONCAT('Guild ID ', r.guild_id)) "
+		"FROM guild_disband_requests r LEFT JOIN guilds g ON g.id = r.guild_id "
+		"WHERE r.account_id = {} AND r.review_notice_pending = 1 AND r.status = 'expired' ORDER BY r.id",
+		AccountID()), false);
+	if (!disbands.Success()) {
+		return;
+	}
+	for (auto row : disbands) {
+		auto claimed = database.QueryDatabase(fmt::format(
+			"UPDATE guild_disband_requests SET review_notice_pending = 0 "
+			"WHERE id = {} AND account_id = {} AND review_notice_pending = 1", row[0], AccountID()), false);
+		if (claimed.Success() && claimed.RowsAffected() == 1) {
+			Message(Chat::Yellow, "Your request #%s to disband '%s' expired without GM review. This request did not delete the guild.", row[0], row[2]);
+		}
+	}
+
+	auto delete_blocks = database.QueryDatabase(fmt::format(
+		"SELECT b.id, COALESCE(c.name, CONCAT('Character ID ', b.character_id)), "
+		"COALESCE(g.name, CONCAT('Guild ID ', b.guild_id)) "
+		"FROM guild_leader_delete_blocks b LEFT JOIN character_data c ON c.id = b.character_id "
+		"LEFT JOIN guilds g ON g.id = b.guild_id "
+		"WHERE b.account_id = {} AND b.notice_pending = 1 ORDER BY b.id", AccountID()), false);
+	if (!delete_blocks.Success()) {
+		return;
+	}
+	for (auto row : delete_blocks) {
+		auto claimed = database.QueryDatabase(fmt::format(
+			"UPDATE guild_leader_delete_blocks SET notice_pending = 0 "
+			"WHERE id = {} AND account_id = {} AND notice_pending = 1", row[0], AccountID()), false);
+		if (claimed.Success() && claimed.RowsAffected() == 1) {
+			Message(Chat::Yellow, "%s leads '%s' and was not deleted. Petition a GM to transfer leadership or disband the guild before deleting this character.", row[1], row[2]);
+		}
+	}
+}
+
 void EntityList::SendGuildMOTD(uint32 guild_id) {
 	if(guild_id == GUILD_NONE)
 		return;
@@ -183,13 +271,33 @@ void EntityList::SendGuildSpawnAppearance(uint32 guild_id) {
 		Client *client = it->second;
 		if (client->GuildID() == guild_id) {
 			client->SendGuildSpawnAppearance();
-			Raid* pRaid = client->GetRaid();
-			if (pRaid)
-			{
-				pRaid->UpdateGuildRank(client);
-			}
 		}
 		++it;
+	}
+
+	if (raid_list.empty()) {
+		return;
+	}
+
+	// A raid copy can contain members whose Client objects live in other zones.
+	auto ranks = database.QueryDatabase(fmt::format(
+		"SELECT rm.raidid, rm.name, gm.rank >= {} FROM raid_members rm "
+		"JOIN guild_members gm ON gm.char_id = rm.charid WHERE gm.guild_id = {}",
+		GUILD_OFFICER, guild_id), false);
+	if (!ranks.Success()) {
+		return;
+	}
+	for (auto row : ranks) {
+		auto* raid = GetRaidByID(Strings::ToUnsignedInt(row[0]));
+		if (!raid) {
+			continue;
+		}
+		for (auto& member : raid->members) {
+			if (strcasecmp(member.membername, row[1]) == 0) {
+				member.IsGuildOfficer = row[2][0] == '1';
+				break;
+			}
+		}
 	}
 }
 

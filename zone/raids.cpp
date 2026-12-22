@@ -19,17 +19,24 @@
 #include "../common/strings.h"
 #include "../common/misc_functions.h"
 
+#include <algorithm>
+
 #include "client.h"
 #include "entity.h"
 #include "groups.h"
+#include "guild_mgr.h"
 #include "mob.h"
 #include "raids.h"
+#include "../common/guild_policy.h"
 #include "string_ids.h"
 
 #include "worldserver.h"
+#include "zone.h"
+#include "../common/zone_store.h"
 
 extern EntityList entity_list;
 extern WorldServer worldserver;
+extern Zone* zone;
 
 Raid::Raid(uint32 raidID)
 : GroupIDConsumer(raidID)
@@ -38,7 +45,6 @@ Raid::Raid(uint32 raidID)
 	leader = nullptr;
 	memset(leadername, 0, 64);
 	currentleaderguildid = GUILD_NONE;
-	raid_engage_check_result = true;
 	LootType = 1;
 	disbandCheck = false;
 	forceDisband = false;
@@ -55,7 +61,6 @@ Raid::Raid(Client* nLeader)
 	LootType = 1;
 	disbandCheck = false;
 	forceDisband = false;
-	raid_engage_check_result = true;
 }
 
 Raid::~Raid()
@@ -565,6 +570,175 @@ bool Raid::IsGuildOfficerInRaidOfGuild(uint32 guild_id)
 	return false;
 }
 
+bool Raid::MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_id, uint32)
+{
+	if (guild_id <= 1 || guild_id == GUILD_NONE) {
+		return false;
+	}
+
+	const auto below_required_level = database.QueryDatabase(fmt::format(
+		"SELECT 1 FROM guilds g "
+		"LEFT JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
+		"WHERE g.id = {} AND g.raid_unlock_grandfathered = 0 AND "
+		"(leader.id IS NULL OR GREATEST(leader.level, leader.level2) < {})",
+		guild_id, GuildPolicy::InstanceLeaderMinLevel()));
+	if (!below_required_level.Success() || below_required_level.RowCount() == 0) {
+		return false;
+	}
+
+	client.Message(Chat::Red, "Druzzil Ro's voice echoes in your mind. 'I cannot open this guild's instance until its leader reaches level %u.'",
+		static_cast<unsigned>(GuildPolicy::InstanceLeaderMinLevel()));
+	return true;
+}
+
+bool Raid::CheckGuildActivity(uint32 guild_id, Client* client, bool allow_on_error)
+{
+	if (!RuleB(Quarm, EnableGuildActivityGate) || guild_id <= 1 || guild_id == GUILD_NONE) {
+		return true;
+	}
+	auto activity = database.QueryDatabase(fmt::format(
+		"SELECT COALESCE(s.eligible, 0) OR EXISTS (SELECT 1 FROM account a WHERE a.force_guild_id = g.id), "
+		"COALESCE(s.active_accounts, 0) FROM guilds g LEFT JOIN guild_activity_status s ON s.guild_id = g.id "
+		"WHERE g.id = {}", guild_id), false);
+	if (!activity.Success()) {
+		if (client && !allow_on_error) {
+			client->Message(Chat::Red, "Guild activity eligibility could not be verified. Please try again shortly.");
+		}
+		return allow_on_error;
+	}
+	if (activity.RowCount() != 0 && Strings::ToUnsignedInt((*activity.begin())[0]) != 0) {
+		return true;
+	}
+	if (client) {
+		const auto active = activity.RowCount() == 0 ? 0 : Strings::ToUnsignedInt((*activity.begin())[1]);
+		client->Message(Chat::Red, "Druzzil Ro's voice echoes in your mind. 'This guild's thread is too thin to hold its own planes. "
+			"At least %u members on separate accounts, level %d or higher, must each play %d minutes and demonstrate activity within %d days. "
+			"Active now: %u. The check runs daily at 6 AM.'", GuildPolicy::ActivityMinAccounts(),
+			GuildPolicy::ActivityMinLevel(), GuildPolicy::ActivityMinMinutes(), GuildPolicy::ActivityWindowDays(), active);
+	}
+	return false;
+}
+
+bool Raid::CanEngageTimeGuild(uint32 guild_id)
+{
+	if (!raid_engage_check_result) {
+		return false;
+	}
+	if (!RuleB(Quarm, EnableGuildActivityGate)) {
+		return true;
+	}
+	const auto now = Timer::GetTimeSeconds();
+	if (time_activity_checked_at != now || time_activity_checked_for != guild_id) {
+		time_activity_checked_at = now;
+		time_activity_checked_for = guild_id;
+		time_activity_allowed = CheckGuildActivity(guild_id, nullptr, true);
+	}
+	return time_activity_allowed;
+}
+
+void Raid::MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint32 zone_id)
+{
+	if (MessageGuildInstanceLeaderLevelRequired(client, guild_id, zone_id)) {
+		return;
+	}
+	if (client.GetLevel() < GuildPolicy::InstancePlayerMinLevel()) {
+		client.Message(Chat::Red, "You must be level %u to enter a guild instance.",
+			static_cast<unsigned>(GuildPolicy::InstancePlayerMinLevel()));
+		return;
+	}
+	if (guild_id <= 1 || guild_id == GUILD_NONE) {
+		client.Message(Chat::Red, "Your raid leader must belong to the guild hosting the instance.");
+		return;
+	}
+	if (!guild_mgr.IsGuildRaidEnabled(guild_id)) {
+		client.Message(Chat::Red, "You are unable to enter a guild instance as you haven't contacted customer support to enable it. Please contact us via #petition in Discord to gain access.");
+		return;
+	}
+	if (!CheckGuildActivity(guild_id, &client)) {
+		return;
+	}
+
+	if (IsGuildMembersOnlyInstance(guild_id, zone_id) && client.GuildID() != guild_id) {
+		client.Message(Chat::Red, "Druzzil Ro's voice echoes in your mind, sorrowful and concerned. 'I cannot find you within this thread of time. Should you enter, its fragile weave may fracture beyond repair. I cannot permit you to join your friends here.'");
+		return;
+	}
+	if (IsTimekeeperManagedInstance(zone_id)) {
+		if (client.GuildID() == guild_id) {
+			client.Message(Chat::Red, "Your guild's instance could not be opened. Verify your guild membership and raid unlock.");
+			return;
+		}
+		client.Message(Chat::Red, "To enter as a guest, you must be in an eligible raid with a member of the host guild.");
+		return;
+	}
+	client.Message(Chat::Red, "Your raid needs two online characters at level %u or higher. At least one must belong to the host guild.",
+		static_cast<unsigned>(GuildPolicy::InstancePlayerMinLevel()));
+}
+
+static bool GuildInstanceCharacterEligible(uint32 character_id, uint32 guild_id, bool require_host_member)
+{
+	const std::string member_filter = require_host_member
+		? fmt::format(" AND gm.guild_id = {}", guild_id) : std::string();
+	auto eligible = database.QueryDatabase(fmt::format(
+		"SELECT 1 FROM guilds g "
+		"LEFT JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
+		"JOIN character_data c ON c.id = {} AND c.is_deleted = 0 AND c.level >= {} "
+		"LEFT JOIN guild_members gm ON gm.char_id = c.id "
+		"LEFT JOIN guild_activity_status gas ON gas.guild_id = g.id "
+		"WHERE g.id = {} AND g.raid_enabled <> 0 AND (gm.guild_id IS NULL OR gm.guild_id <> 1){} "
+		"AND (g.raid_unlock_grandfathered <> 0 OR GREATEST(leader.level, leader.level2) >= {}) "
+		"AND ({} OR gas.eligible <> 0 OR EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id)) LIMIT 1",
+		character_id, GuildPolicy::InstancePlayerMinLevel(), guild_id, member_filter, GuildPolicy::InstanceLeaderMinLevel(), !RuleB(Quarm, EnableGuildActivityGate)));
+	return eligible.Success() && eligible.RowCount() == 1;
+}
+
+bool Raid::CanUseGuildInstanceOnLogin(uint32 character_id, uint32 guild_id, uint32 zone_id)
+{
+	// A guest camped in a Slow Down instance cannot log back in after Restore.
+	return GuildInstanceCharacterEligible(character_id, guild_id, IsGuildMembersOnlyInstance(guild_id, zone_id));
+}
+
+bool Raid::IsTimekeeperManagedInstance(uint32 zone_id)
+{
+	if (!RuleB(Quarm, EnableGuildInstanceRespawnControl) || zone_id == 0 ||
+		zone_id == Zones::POTIMEA || zone_id == Zones::POTIMEB) {
+		return false;
+	}
+	const auto* destination = GetZone(zone_id);
+	// PoJustice still uses legacy expansion metadata in the zone table.
+	return zone_id == Zones::POJUSTICE || (destination && destination->expansion == PlanesEQEra);
+}
+
+bool Raid::CanEnterGuildInstance(Client& client, uint32 guild_id, uint32 zone_id)
+{
+	if (guild_id <= 1 || guild_id == GUILD_NONE || client.GuildID() == 1 ||
+		client.GetLevel() < GuildPolicy::InstancePlayerMinLevel()) {
+		return false;
+	}
+
+	if (IsTimekeeperManagedInstance(zone_id)) {
+		if (client.GuildID() == guild_id) {
+			return GuildInstanceCharacterEligible(client.CharacterID(), guild_id, true);
+		}
+		if (IsGuildMembersOnlyInstance(guild_id, zone_id)) {
+			return false;
+		}
+	}
+
+	auto* raid = client.GetRaid();
+	return raid && raid->CanRaidEngageRaidTarget(guild_id, zone_id, client.CharacterID());
+}
+
+bool Raid::IsGuildMembersOnlyInstance(uint32 guild_id, uint32 zone_id)
+{
+	if (guild_id <= 1 || guild_id == GUILD_NONE || !IsTimekeeperManagedInstance(zone_id)) {
+		return false;
+	}
+	if (zone && zone->GetZoneID() == zone_id && zone->GetGuildID() == guild_id) {
+		return zone->InstanceRespawnsEnabled();
+	}
+	return Zone::GuildInstanceRespawnsEnabledFor(guild_id);
+}
+
 bool Raid::CanRaidEngageRaidTarget(uint32 guild_id)
 {
 
@@ -586,6 +760,62 @@ bool Raid::CanRaidEngageRaidTarget(uint32 guild_id)
 		return false;
 
 	return true;
+}
+
+bool Raid::CanRaidEngageRaidTarget(uint32 guild_id, uint32, uint32 character_id)
+{
+	if (guild_id == 1) {
+		return true;
+	}
+	if (guild_id == 0 || guild_id == GUILD_NONE || !guild_mgr.GuildExists(guild_id) || RaidCount() < 2) {
+		return false;
+	}
+
+	const auto can_participate = [this, character_id]() {
+		const auto& eligible = guild_online_eligible_characters;
+		return guild_online_eligible && (character_id == 0 ||
+			std::find(eligible.begin(), eligible.end(), character_id) != eligible.end());
+	};
+	const auto now = Timer::GetTimeSeconds();
+	if (guild_online_checked_at == now && guild_online_checked_for == guild_id) {
+		return can_participate();
+	}
+	guild_online_checked_at = now;
+	guild_online_checked_for = guild_id;
+	guild_online_eligible = false;
+	guild_online_eligible_characters.clear();
+
+	// Use the leader's highest level so a death cannot take away the level unlock.
+	auto online = database.QueryDatabase(fmt::format(
+		"SELECT c.id, COALESCE(gm.guild_id, 0) FROM raid_members rm "
+		"JOIN guilds g ON g.id = {} AND g.raid_enabled <> 0 "
+		"LEFT JOIN guild_activity_status gas ON gas.guild_id = g.id "
+		"LEFT JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
+		"JOIN character_data c ON c.id = rm.charid AND c.is_deleted = 0 AND c.level >= {} "
+		"JOIN account a ON a.id = c.account_id AND a.charname = c.name AND a.active = 1 "
+		"LEFT JOIN guild_members gm ON gm.char_id = c.id "
+		"WHERE rm.raidid = {} AND (gm.guild_id IS NULL OR gm.guild_id <> 1) "
+		"AND (g.raid_unlock_grandfathered <> 0 OR GREATEST(leader.level, leader.level2) >= {}) "
+		"AND ({} OR gas.eligible <> 0 OR EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id))",
+		guild_id, GuildPolicy::InstancePlayerMinLevel(), GetID(), GuildPolicy::InstanceLeaderMinLevel(), !RuleB(Quarm, EnableGuildActivityGate)));
+	if (!online.Success()) {
+		return false;
+	}
+
+	bool host_member_online = false;
+	for (auto row : online) {
+		const auto member_id = Strings::ToUnsignedInt(row[0]);
+		auto* member = entity_list.GetClientByCharID(member_id);
+		if (member && !member->Connected()) {
+			continue;
+		}
+		guild_online_eligible_characters.push_back(member_id);
+		if (Strings::ToUnsignedInt(row[1]) == guild_id) {
+			host_member_online = true;
+		}
+	}
+	guild_online_eligible = host_member_online && guild_online_eligible_characters.size() >= 2;
+	return can_participate();
 }
 
 uint32 Raid::GetPresentMembersFromGuildID(uint32 guild_id)
@@ -1793,10 +2023,11 @@ bool Raid::LearnMembers()
 {
 	memset(members, 0, (sizeof(RaidMember)*MAX_RAID_MEMBERS));
 
-	std::string query = StringFormat("SELECT name, groupid, _class, level, "
-                                    "isgroupleader, israidleader, islooter, guild_id, is_officer "
-                                    "FROM raid_members WHERE raidid = %lu",
-                                    (unsigned long)GetID());
+	const auto query = fmt::format(
+		"SELECT rm.name, rm.groupid, rm._class, rm.level, rm.isgroupleader, rm.israidleader, "
+		"rm.islooter, rm.guild_id, COALESCE(gm.rank >= {}, rm.is_officer) "
+		"FROM raid_members rm LEFT JOIN guild_members gm ON gm.char_id = rm.charid AND gm.guild_id = rm.guild_id "
+		"WHERE rm.raidid = {}", GUILD_OFFICER, GetID());
     auto results = database.QueryDatabase(query);
 	if (!results.Success())
 	{
@@ -1860,8 +2091,9 @@ void Raid::VerifyRaid()
 		}
 	}
 
-	if (zone && zone->GetGuildID() != GUILD_NONE)
-	{
+	guild_online_checked_at = 0;
+	time_activity_checked_at = 0;
+	if (zone && zone->GetGuildID() != GUILD_NONE && (zone->GetZoneID() == Zones::POTIMEA || zone->GetZoneID() == Zones::POTIMEB)) {
 		raid_engage_check_result = CanRaidEngageRaidTarget(zone->GetGuildID());
 	}
 

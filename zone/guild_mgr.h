@@ -19,6 +19,10 @@ extern PetitionList petition_list;
 class Client;
 class ServerPacket;
 
+inline constexpr char GuildDisbandPetitionNotice[] =
+	"GUILD DELETIONS REQUIRE A PETITION IN DISCORD. "
+	"YOUR GUILD WILL NOT BE DELETED UNTIL REVIEWED BY A GAMEMASTER THROUGH A PETITION IN DISCORD.";
+
 class GuildApproval
 {
 public:

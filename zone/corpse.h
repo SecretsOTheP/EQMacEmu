@@ -70,6 +70,7 @@ class Corpse : public Mob {
 	bool			IsBecomeNPCCorpse() const { return become_npc; }
 	virtual void	DepopNPCCorpse();
 	virtual void	DepopPlayerCorpse();
+	void EvacuateFromGuildInstance();
 	bool			Process();
 	bool			DepopProcess();
 	bool			Save();
@@ -127,6 +128,7 @@ class Corpse : public Mob {
 	void	AddLooter(Mob *who);
 	uint32	CountItems();
 	bool	CanPlayerLoot(std::string playername);
+	bool	IsLootLockoutDenied(Client* client, bool notify) const;
 	bool    ContainsLegacyItem();
 	void	ProcessLootLockouts(Client* give_exp_client, NPC* in_npc);
 	void	AddPlayerLockout(Client* c);
@@ -169,6 +171,8 @@ protected:
 	std::list<uint32> MoveItemToCorpse(Client *client, EQ::ItemInstance *item, int16 equipslot);
 
 private:
+	void CloseLootWindow(Client* client);
+	bool SaveToGuildInstance(uint32 guild_id);
 	bool		is_player_corpse;
 	bool		is_corpse_changed;
 	bool		corpse_graveyard_forced = false;
@@ -191,6 +195,7 @@ private:
 	bool		rez; /*Sets if a corpse has been rezzed or not to determine if XP should be given*/
 	bool		become_npc;
 	std::unordered_set<std::string>	allowed_looters; // People allowed to loot the corpse, character name
+	std::unordered_set<std::string> lockout_removed_looters; // Original loot permissions suppressed by raid lockouts.
 	std::unordered_set<std::string>	denied_looters; // People not allowed to loot the corpse, character name
 	std::unordered_set<std::string>	temporarily_allowed_looters; // People that are eligible to loot a corpse that has a loot-lockout
 	std::unordered_set<std::string> sf_kill_credit; // Names of self-found players who got the initial kill credit
