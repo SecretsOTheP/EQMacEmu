@@ -4,9 +4,7 @@ ALTER TABLE discord_webhooks
 CREATE UNIQUE INDEX IF NOT EXISTS discord_webhooks_type
     ON discord_webhooks (webhook_type);
 
--- Configure this row with a webhook URL created for the guild approvals channel:
--- https://discord.com/channels/1133452007412334643/1176748642296672256
--- Local test channel: https://discord.com/channels/1579171195893448767/1579171197722042380
+-- Staff configure this row with the Discord webhook URL for guild request notifications.
 INSERT INTO discord_webhooks (webhook_name, webhook_type, webhook_url, created_at)
 VALUES ('Guild Creation Requests', 'guild_creation_request', '', NOW())
 ON DUPLICATE KEY UPDATE webhook_type = VALUES(webhook_type);

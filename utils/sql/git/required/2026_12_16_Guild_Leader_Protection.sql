@@ -1,4 +1,4 @@
--- Project Quarm January realm only. Apply after the 2026_12_15_Guild_* migrations.
+-- Apply after the 2026_12_15_Guild_* migrations.
 -- Guild leaders cannot be deleted; staff resolve leadership by petition; orphaned
 -- guilds keep counting against their last known leader account.
 

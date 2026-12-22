@@ -1815,19 +1815,21 @@ bool BaseGuildManager::SweepDeletedGuildState(const std::set<uint32>& running_gu
 	}
 	const auto cap = RuleI(Guild, MaxGuilds);
 	auto leftovers = m_db->QueryDatabase(fmt::format(
-		"SELECT x.id FROM ("
-		"SELECT zone_guild_id AS id FROM character_corpses WHERE zone_guild_id >= 2 AND zone_guild_id < {0} "
-		"UNION SELECT e_zone_guild_id FROM character_data WHERE e_zone_guild_id >= 2 AND e_zone_guild_id < {0} "
-		"UNION SELECT guild_id FROM respawn_times WHERE guild_id >= 2 AND guild_id < {0} "
-		"UNION SELECT instance_id FROM spawn_condition_values WHERE instance_id >= 2 AND instance_id < {0} "
-		"UNION SELECT zone_guild_id FROM character_corpses_backup WHERE zone_guild_id >= 2 AND zone_guild_id < {0} "
-		"UNION SELECT guild_id FROM guild_activity_status WHERE guild_id >= 2 AND guild_id < {0} "
-		"UNION SELECT guild_id FROM guild_instance_boss_kills WHERE guild_id >= 2 AND guild_id < {0} "
-		"UNION SELECT CAST(value AS UNSIGNED) FROM quest_globals WHERE name LIKE 'time!_guild!_%' ESCAPE '!') x "
-		"WHERE x.id >= 2 AND x.id < {0} AND NOT EXISTS (SELECT 1 FROM guilds g WHERE g.id = x.id) "
-		"AND NOT EXISTS (SELECT 1 FROM guild_creation_requests r WHERE r.pending_guild_id = x.id) "
-		"AND (EXISTS (SELECT 1 FROM guild_staff_actions s WHERE s.guild_id = x.id AND s.action IN ('disband','abandoned')) "
-		"OR EXISTS (SELECT 1 FROM guild_self_service h WHERE h.guild_id = x.id AND h.action = 'disband'))", cap), false);
+		"SELECT retired.id FROM ("
+		"SELECT guild_id AS id FROM guild_staff_actions WHERE action IN ('disband','abandoned') "
+		"UNION SELECT guild_id FROM guild_self_service WHERE action = 'disband') retired "
+		"WHERE retired.id >= 2 AND retired.id < {0} "
+		"AND NOT EXISTS (SELECT 1 FROM guilds g WHERE g.id = retired.id) "
+		"AND NOT EXISTS (SELECT 1 FROM guild_creation_requests r WHERE r.pending_guild_id = retired.id) "
+		"AND (EXISTS (SELECT 1 FROM character_corpses WHERE zone_guild_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM character_data WHERE e_zone_guild_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM respawn_times WHERE guild_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM spawn_condition_values WHERE instance_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM character_corpses_backup WHERE zone_guild_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM guild_activity_status WHERE guild_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM guild_instance_boss_kills WHERE guild_id = retired.id) "
+		"OR EXISTS (SELECT 1 FROM quest_globals WHERE charid = 0 AND npcid = 223077 AND zoneid = 223 "
+		"AND name LIKE 'time!_guild!_%' ESCAPE '!' AND CAST(value AS UNSIGNED) = retired.id))", cap), false);
 	if (!leftovers.Success()) {
 		return false;
 	}

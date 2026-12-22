@@ -1,6 +1,6 @@
 # Project Quarm January — maintainer quick reference
 
-Audience: maintainers and reviewers working on Project Quarm. The server owner decides policy. Values below describe the January change set; review them against the current branch.
+Audience: maintainers and reviewers working on Project Quarm. The server owner decides policy. Values below describe the guild change set; review them against the current branch.
 
 ## Start here
 
@@ -24,7 +24,7 @@ Audience: maintainers and reviewers working on Project Quarm. The server owner d
 | Abandonment | Off by default; GM opt-in for a specific guild | `guilds.abandonment_started_at` default 0; `StaffSetGuildAbandonment`, `CheckGuildAbandonment`, `GetGuildAbandonmentNotice`. |
 | Armed timer | 120 days; delete on day 121 | `Quarm:GuildAbandonmentDays`; warnings shift relative to the configured duration. Staff alerts at the first and final-week stages. |
 | Slot reuse | 1 hour | `GuildIdReuseDelay`; allocator and cleanup. |
-| Raid leader unlock | 46 | `Quarm:GuildInstanceLeaderMinLevel`; applies to the normal guild instance unlock and admission. |
+| Raid leader unlock | 46 | `Quarm:GuildInstanceLeaderMinLevel`; guilds already raid-enabled at release are grandfathered. Future guilds require a qualifying canonical leader. |
 | Admission player level | 46 | `Quarm:GuildInstancePlayerMinLevel`; normal private-instance entry and engage checks. |
 | Activity threshold | 6 distinct forum accounts | `Quarm:GuildActivityMinAccounts`; messages and report use the same rule. |
 | Activity level | 46 | `Quarm:GuildActivityMinLevel`; separate from admission and unlock levels. |
@@ -88,8 +88,10 @@ Keep lifecycle transactions/locks and the deletion/evacuation path intact for pa
 
 ## Required migrations
 
-Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. `2026_12_21_Guild_Policy_Rules.sql` seeds the editable rules without overriding existing values. Apply the activity migration before deploying its binaries; enforcement remains off until staff explicitly runs `#guild activity on`. Wait for a successful weekly report and review projected eligibility before enabling the gate, ideally outside raid prime time. Until the first successful check, guilds without eligibility rows would be sealed if enforcement were enabled.
+Apply the required migrations in filename order. The base guild creation request table precedes the Discord migration; leader protection precedes abandonment. Apply the grandfathering and cleanup index migrations before activating the new binaries. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. `2026_12_21_Guild_Policy_Rules.sql` seeds the editable rules without overriding existing values. Apply the activity migration before deploying its binaries; enforcement remains off until staff explicitly runs `#guild activity on`. Wait for a successful weekly report and review projected eligibility before enabling the gate, ideally outside raid prime time. Until the first successful check, guilds without eligibility rows would be sealed if enforcement were enabled.
 
 ## Plane of Time exceptions
 
 The existing AutomatedRaidRotationRaidGuildMemberCountRequirement, AutomatedRaidRotationRaidNonMemberCountRequirement and AutomatedRaidRotationRaidGuildLevelRequirement rules remain on the legacy Plane of Time path. Other private planes use the new two-player eligibility checks. The activity gate is also enforced for private Time; legacy Time raid-size, officer and level rules remain. The activity entry denial text and report use the current database rules. The Time helper marker uses an eight-day quest-global; it must continue to outlast the applicable foreign save for its loot restriction to be effective.
+
+The guild grandfathering migration is one-time and preserves existing raid-enabled guilds, including those with low-level or missing leaders. Newly created guild rows, including reused IDs, default to the normal leader-level requirement. The retired-ID sweep probes only guild IDs with documented prior deletion. The cleanup indexes also cover allocator lookups. Staff must configure the `guild_creation_request` Discord webhook URL before alerts can be delivered.

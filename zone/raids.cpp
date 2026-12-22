@@ -578,8 +578,9 @@ bool Raid::MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_
 
 	const auto below_required_level = database.QueryDatabase(fmt::format(
 		"SELECT 1 FROM guilds g "
-		"JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
-		"WHERE g.id = {} AND GREATEST(leader.level, leader.level2) < {}",
+		"LEFT JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
+		"WHERE g.id = {} AND g.raid_unlock_grandfathered = 0 AND "
+		"(leader.id IS NULL OR GREATEST(leader.level, leader.level2) < {})",
 		guild_id, GuildPolicy::InstanceLeaderMinLevel()));
 	if (!below_required_level.Success() || below_required_level.RowCount() == 0) {
 		return false;
@@ -679,13 +680,14 @@ static bool GuildInstanceCharacterEligible(uint32 character_id, uint32 guild_id,
 		? fmt::format(" AND gm.guild_id = {}", guild_id) : std::string();
 	auto eligible = database.QueryDatabase(fmt::format(
 		"SELECT 1 FROM guilds g "
-		"JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 AND GREATEST(leader.level, leader.level2) >= {} "
+		"LEFT JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
 		"JOIN character_data c ON c.id = {} AND c.is_deleted = 0 AND c.level >= {} "
 		"LEFT JOIN guild_members gm ON gm.char_id = c.id "
 		"LEFT JOIN guild_activity_status gas ON gas.guild_id = g.id "
 		"WHERE g.id = {} AND g.raid_enabled <> 0 AND (gm.guild_id IS NULL OR gm.guild_id <> 1){} "
+		"AND (g.raid_unlock_grandfathered <> 0 OR GREATEST(leader.level, leader.level2) >= {}) "
 		"AND ({} OR gas.eligible <> 0 OR EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id)) LIMIT 1",
-		GuildPolicy::InstanceLeaderMinLevel(), character_id, GuildPolicy::InstancePlayerMinLevel(), guild_id, member_filter, !RuleB(Quarm, EnableGuildActivityGate)));
+		character_id, GuildPolicy::InstancePlayerMinLevel(), guild_id, member_filter, GuildPolicy::InstanceLeaderMinLevel(), !RuleB(Quarm, EnableGuildActivityGate)));
 	return eligible.Success() && eligible.RowCount() == 1;
 }
 
@@ -788,13 +790,14 @@ bool Raid::CanRaidEngageRaidTarget(uint32 guild_id, uint32, uint32 character_id)
 		"SELECT c.id, COALESCE(gm.guild_id, 0) FROM raid_members rm "
 		"JOIN guilds g ON g.id = {} AND g.raid_enabled <> 0 "
 		"LEFT JOIN guild_activity_status gas ON gas.guild_id = g.id "
-		"JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 AND GREATEST(leader.level, leader.level2) >= {} "
+		"LEFT JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
 		"JOIN character_data c ON c.id = rm.charid AND c.is_deleted = 0 AND c.level >= {} "
 		"JOIN account a ON a.id = c.account_id AND a.charname = c.name AND a.active = 1 "
 		"LEFT JOIN guild_members gm ON gm.char_id = c.id "
 		"WHERE rm.raidid = {} AND (gm.guild_id IS NULL OR gm.guild_id <> 1) "
+		"AND (g.raid_unlock_grandfathered <> 0 OR GREATEST(leader.level, leader.level2) >= {}) "
 		"AND ({} OR gas.eligible <> 0 OR EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id))",
-		guild_id, GuildPolicy::InstanceLeaderMinLevel(), GuildPolicy::InstancePlayerMinLevel(), GetID(), !RuleB(Quarm, EnableGuildActivityGate)));
+		guild_id, GuildPolicy::InstancePlayerMinLevel(), GetID(), GuildPolicy::InstanceLeaderMinLevel(), !RuleB(Quarm, EnableGuildActivityGate)));
 	if (!online.Success()) {
 		return false;
 	}

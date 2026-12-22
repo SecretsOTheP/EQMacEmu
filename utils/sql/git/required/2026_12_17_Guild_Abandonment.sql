@@ -1,4 +1,4 @@
--- Project Quarm January realm only. Apply after 2026_12_16_Guild_Leader_Protection.sql
+-- Apply after 2026_12_16_Guild_Leader_Protection.sql
 -- and before deploying the binaries that run the guild abandonment check.
 
 -- One row per guild inside the abandonment window (leader inactive 100+ days).

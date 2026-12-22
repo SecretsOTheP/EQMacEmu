@@ -1011,7 +1011,11 @@ void Client::SetLevel(uint8 set_level, bool command)
 	const auto guild_id = GuildID();
 	if (unlocked && guild_id > 1 && guild_id != GUILD_NONE &&
 	    guild_mgr.IsGuildLeader(guild_id, CharacterID()) && guild_mgr.IsGuildRaidEnabled(guild_id)) {
-		Message(Chat::Yellow, "Druzzil Ro's voice echoes in your mind. 'Raid instances are now unlocked for your guild.'");
+		auto guild = database.QueryDatabase(fmt::format(
+			"SELECT 1 FROM guilds WHERE id = {} AND raid_unlock_grandfathered = 0", guild_id), false);
+		if (guild.Success() && guild.RowCount() == 1) {
+			Message(Chat::Yellow, "Druzzil Ro's voice echoes in your mind. 'Raid instances are now unlocked for your guild.'");
+		}
 	}
 }
 

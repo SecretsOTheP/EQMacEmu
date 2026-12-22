@@ -1,4 +1,4 @@
--- Project Quarm January realm only. Apply after 2026_12_16_Guild_Abandonment.sql,
+-- Apply after 2026_12_17_Guild_Abandonment.sql,
 -- on release day, before deploying the binaries that read guild_activity_status.
 -- Private guild instances need 6 active forum accounts (level 46+, 2 hours played and some
 -- progress or qualifying gameplay in the last 7 days). Raid boss kills are logged to flag "shell" guilds for staff.
