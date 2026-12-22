@@ -2194,6 +2194,8 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 				{26584, 2966, 60}, // Torque of the Wyrmlord
 				{26606, 2980, 60}, // Talisman of the Burrower
 				{26601, 2977, 60}, // Shadowed Storm Sphere
+				{10652, 1940, 60}, // Celestial Fists
+				{12623, 1940, 60}, // Gauntlets of Enlightenment
 				{4299, 411, 30}, // Blazing Vambraces
 				{5702, 191, 30}, // Earring of Blazing Energy
 				{28887, 2197, 30}, // Cloak of Icy Shadows
