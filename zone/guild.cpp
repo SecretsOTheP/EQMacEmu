@@ -206,7 +206,7 @@ void Client::SendGuildCreationReviewNotices()
 		if (Strings::EqualFold(row[3], "approved")) {
 			Message(Chat::Yellow, "Your guild request for '%s' was approved. Guild ID: %s.", row[1], row[2]);
 		} else if (Strings::EqualFold(row[3], "expired")) {
-			Message(Chat::Yellow, "Your guild creation request #%s for '%s' expired after seven days without GM review. You may submit a new request.", row[0], row[1]);
+			Message(Chat::Yellow, "Your guild creation request #%s for '%s' expired without GM review. You may submit a new request.", row[0], row[1]);
 		} else if (Strings::EqualFold(row[3], "cancelled")) {
 			Message(Chat::Yellow, "Your guild creation request #%s for '%s' was cancelled because you joined a guild.", row[0], row[1]);
 		} else {
@@ -227,7 +227,7 @@ void Client::SendGuildCreationReviewNotices()
 			"UPDATE guild_disband_requests SET review_notice_pending = 0 "
 			"WHERE id = {} AND account_id = {} AND review_notice_pending = 1", row[0], AccountID()), false);
 		if (claimed.Success() && claimed.RowsAffected() == 1) {
-			Message(Chat::Yellow, "Your request #%s to disband '%s' expired after seven days without GM review. This request did not delete the guild.", row[0], row[2]);
+			Message(Chat::Yellow, "Your request #%s to disband '%s' expired without GM review. This request did not delete the guild.", row[0], row[2]);
 		}
 	}
 

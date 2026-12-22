@@ -18,6 +18,7 @@
 #include "../common/global_define.h"
 #include "../common/eqemu_logsys.h"
 #include "../common/servertalk.h"
+#include "../common/rulesys.h"
 #include "../common/misc_functions.h"
 #include "../common/packet_functions.h"
 #include "../common/md5.h"
@@ -154,6 +155,10 @@ void WorldServer::ProcessMessage(uint16 opcode, EQ::Net::Packet &p) {
 			break;
 		}
 		case ServerOP_KeepAlive: {
+			break;
+		}
+		case ServerOP_ReloadRules: {
+			RuleManager::Instance()->LoadRules(&database, RuleManager::Instance()->GetActiveRuleset());
 			break;
 		}
 		case ServerOP_ReloadLogs: {

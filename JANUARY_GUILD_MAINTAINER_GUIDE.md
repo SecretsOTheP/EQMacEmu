@@ -15,20 +15,24 @@ Audience: maintainers and reviewers working on Project Quarm. The server owner d
 
 | Policy | Current value | Source and related text |
 |---|---|---|
+| Guild creation minimum | 25 | `Quarm:GuildCreationMinLevel` in `rule_values`; eligibility and in-game text use the same rule. Change the saved rule and run `#reload rules` to update it. |
+| Creation/disband cooldown | 7 days | `Quarm:GuildSelfServiceCooldownDays`. |
+| Rejected request cooldown | 24 hours | `Quarm:GuildCreationRejectionCooldownHours`. |
+| Request review window | 7 days | `Quarm:GuildRequestReviewWindowDays`; also governs disband request expiry. |
 | Guild ID cap | `Guild:MaxGuilds = 300` in January | Existing DB rule; allocator `BaseGuildManager::_GetFreeGuildID`. Ordinary IDs are 2–299. ID 1 is reserved. No hardcoded cap change needed. |
 | Capacity alert | 25 or fewer real available IDs; report changed count only | `GuildSlotWarningThreshold`, `QueueGuildSlotWarning`, `CheckGuildCapacity` in guild_base.cpp; `SendGuildSlotWarnings` in discord_manager.cpp. |
 | Abandonment | Off by default; GM opt-in for a specific guild | `guilds.abandonment_started_at` default 0; `StaffSetGuildAbandonment`, `CheckGuildAbandonment`, `GetGuildAbandonmentNotice`. |
-| Armed timer | 120-day warning period, delete at day 121 | `GuildAbandonmentDeleteDays`, `GuildAbandonmentWarningDays`; stage list 100/105/110/115/116/117/118/119/120. Staff alerts at 100/115 in the warning insert; update Discord wording when changing days. |
+| Armed timer | 120 days; delete on day 121 | `Quarm:GuildAbandonmentDays`; warnings shift relative to the configured duration. Staff alerts at the first and final-week stages. |
 | Slot reuse | 1 hour | `GuildIdReuseDelay`; allocator and cleanup. |
-| Raid leader unlock | 46 | `Raid::GuildInstanceLeaderMinLevel` in raids.h; unlock notification and related player-facing text. |
-| Admission player level | 46 | `Raid::GuildInstancePlayerMinLevel` in raids.h, entry and engage checks. |
-| Activity threshold | 6 distinct forum accounts | `GuildActivityMinAccounts` in guild_base.cpp; update the fixed numbers in raid denial text and weekly Discord formatting/count labels if changed. |
-| Activity level | 46 | `GuildActivityMinLevel`; separate from admission/unlock constants, update wording accordingly. |
-| Time played | 120 minutes | `GuildActivityMinMinutes`; snapshot `character_data.time_played` measured in minutes. |
-| Activity window | 7 days | `GuildActivityWindowDays`; affects snapshots, event-query range, settings retention check and continuity oldest-history cutoff. Update denial and weekly message. |
+| Raid leader unlock | 46 | `Quarm:GuildInstanceLeaderMinLevel`; applies to the normal guild instance unlock and admission. |
+| Admission player level | 46 | `Quarm:GuildInstancePlayerMinLevel`; normal private-instance entry and engage checks. |
+| Activity threshold | 6 distinct forum accounts | `Quarm:GuildActivityMinAccounts`; messages and report use the same rule. |
+| Activity level | 46 | `Quarm:GuildActivityMinLevel`; separate from admission and unlock levels. |
+| Time played | 120 minutes | `Quarm:GuildActivityMinMinutes`; snapshot `character_data.time_played` measured in minutes. |
+| Activity window | 7 days | `Quarm:GuildActivityWindowDays`; snapshots, event-query range, retention and continuity. |
 | Qualifying gameplay | Event IDs 3,4,12,14,22,30,33,45,46 | `GuildActivityEventTypes`; keep required log list/count in sync and include zoning ID 2 as heartbeat only. IDs map to `common/events/player_events.h`. |
-| Two sittings | At least 20 hours between first and last qualifying gameplay event | `GuildActivityEventMinSpreadHours`; `CheckGuildActivity` HAVING expression. |
-| Staff shell audit | 30 days, at least 3 kills, under 90% host members | `GuildShellWindowDays`, `GuildShellMinKills`, `GuildShellMinMemberPercent` and Discord weekly summary. Staff flag only; does not control access. Audit classification is `raid_target` only. |
+| Two sittings | At least 20 hours between first and last qualifying gameplay event | `Quarm:GuildActivityEventMinSpreadHours`. |
+| Staff shell audit | 30 days, at least 3 kills, under 90% host members | `Quarm:GuildShellWindowDays`, `Quarm:GuildShellMinKills`, `Quarm:GuildShellMinMemberPercent`. Staff flag only. Audit classification is `raid_target` only. |
 | Daily check | 6 AM Central with DST; hourly retry on failure | `GuildActivitySchedule::ToCentral`, `ShouldAttempt`, `MarkSuccessful` and world activity block. |
 | Activity launch | Off until staff enables | `Quarm:EnableGuildActivityGate` defaults off; the one-time activity migration initializes all existing rulesets off. Daily calculations continue. |
 | Weekly activity report | Monday 6 AM Central (catch up after a missed check) | `GuildActivitySchedule::ReportWeekStart`, world queues one report per Central week; UCS sends the report. |
@@ -60,8 +64,8 @@ Activity enforcement defaults off; loot lockouts and global automatic-abandonmen
 
 ## Common edit recipes
 
-1. **Change inactivity to N days:** update delete day to N+1, shift warning stages as requested, and update staff-notice stage conditions plus both Discord labels. Leave default-off and activation/recheck logic in place.
-2. **Change the minimum guild activity:** edit the constants in guild_base.cpp. Search all callers and presentation strings for the old numerical values, especially raids.cpp and discord_manager.cpp. Do not change admission level by accident.
+1. **Change inactivity to N days:** set `Quarm:GuildAbandonmentDays`. Delete day and relative warning stages follow the rule. Shortening the duration may make previously armed guilds immediately eligible for deletion; review those guilds before changing it. Run `#reload rules` after editing the database to apply the new timer. A longer saved duration also prevents a stale world rule from deleting the guild.
+2. **Change guild activity thresholds:** edit the active database ruleset, then run `#reload rules`. Eligibility updates at the next successful daily check. Before increasing the activity window, ensure event retention and baseline history cover it; keep the gate off while the new history builds.
 3. **Change the activity event list:** update qualifying IDs, required settings list and its count as a unit. Zoning ID 2 stays required solely for continuity unless the heartbeat policy is changed. Existing event logging and retention settings are external.
 4. **Change capacity warning threshold:** edit `GuildSlotWarningThreshold`. The allocator already calculates real availability, so avoid replacing it with a count of guild rows or the highest guild ID.
 5. **Change a message only:** change the formatter at its source. Check both live player message and login warning if the same policy appears in both. No migration is needed for wording.
@@ -84,8 +88,8 @@ Keep lifecycle transactions/locks and the deletion/evacuation path intact for pa
 
 ## Required migrations
 
-Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. Apply the activity migration before deploying its binaries; enforcement remains off until staff explicitly runs `#guild activity on`. Wait for a successful weekly report and review projected eligibility before enabling the gate, ideally outside raid prime time. Until the first successful check, guilds without eligibility rows would be sealed if enforcement were enabled.
+Apply the required migrations in filename order. Activity requires `2026_12_18_Guild_Activity_Gate.sql`; abandonment opt-in requires `2026_12_19_Guild_Abandonment_Opt_In.sql`. `2026_12_21_Guild_Policy_Rules.sql` seeds the editable rules without overriding existing values. Apply the activity migration before deploying its binaries; enforcement remains off until staff explicitly runs `#guild activity on`. Wait for a successful weekly report and review projected eligibility before enabling the gate, ideally outside raid prime time. Until the first successful check, guilds without eligibility rows would be sealed if enforcement were enabled.
 
 ## Plane of Time exceptions
 
-The existing AutomatedRaidRotationRaidGuildMemberCountRequirement, AutomatedRaidRotationRaidNonMemberCountRequirement and AutomatedRaidRotationRaidGuildLevelRequirement rules remain on the legacy Plane of Time path. Other private planes use the new two-player eligibility checks. The activity gate is also enforced for private Time; legacy Time raid-size, officer and level rules remain. The activity entry denial text includes the current six-account, level-46, seven-day policy; update it alongside the governing constants. The Time helper marker uses an eight-day quest-global; it must continue to outlast the applicable foreign save for its loot restriction to be effective.
+The existing AutomatedRaidRotationRaidGuildMemberCountRequirement, AutomatedRaidRotationRaidNonMemberCountRequirement and AutomatedRaidRotationRaidGuildLevelRequirement rules remain on the legacy Plane of Time path. Other private planes use the new two-player eligibility checks. The activity gate is also enforced for private Time; legacy Time raid-size, officer and level rules remain. The activity entry denial text and report use the current database rules. The Time helper marker uses an eight-day quest-global; it must continue to outlast the applicable foreign save for its loot restriction to be effective.

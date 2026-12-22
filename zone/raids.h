@@ -106,8 +106,6 @@ public:
 	uint32	GetPresentMembersFromGuildID(uint32 guild_id);
 	bool	MeetsFlagRequirement(uint32 zone_id, uint8 required_percent);
 	bool	IsGuildOfficerInRaidOfGuild(uint32 guild_id);
-	static constexpr uint8 GuildInstancePlayerMinLevel = 46;
-	static constexpr uint8 GuildInstanceLeaderMinLevel = 46;
 	static bool MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_id, uint32 zone_id);
 	static bool IsTimekeeperManagedInstance(uint32 zone_id);
 	static bool CanEnterGuildInstance(Client& client, uint32 guild_id, uint32 zone_id);

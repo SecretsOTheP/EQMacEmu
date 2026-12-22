@@ -18,6 +18,7 @@
 
 #include "global_define.h"
 #include "guild_base.h"
+#include "guild_policy.h"
 #include "database.h"
 #include "name_filter.h"
 #include "rulesys.h"
@@ -35,8 +36,6 @@
 #include "emu_constants.h"
 
 namespace {
-constexpr int GuildSelfServiceCooldown = 7 * 24 * 60 * 60;
-constexpr int GuildCreationRejectionCooldown = 24 * 60 * 60;
 constexpr uint32 GuildSlotWarningThreshold = 25;
 
 bool QueueGuildSlotWarning(Database& database, uint32 available_slots)
@@ -200,33 +199,20 @@ bool PurgeRetiredGuildNonTransactionalState(Database& database, uint32 guild_id)
 constexpr int GuildIdReuseDelay = 60 * 60;
 
 constexpr uint32 GuildAbandonmentDay = 24 * 60 * 60;
-constexpr uint32 GuildAbandonmentDeleteDays = 121;
-constexpr std::array<uint32, 9> GuildAbandonmentWarningDays = {100, 105, 110, 115, 116, 117, 118, 119, 120};
+constexpr std::array<uint32, 9> GuildAbandonmentWarningOffsets = {20, 15, 10, 5, 4, 3, 2, 1, 0};
 
-// Small-guild activity gate (owner decision 2026-12-17). A guild's private instances stay open
-// while at least GuildActivityMinAccounts separate forum accounts each have a guild character
-// at level GuildActivityMinLevel+ that, inside the last GuildActivityWindowDays, played at least
-// GuildActivityMinMinutes (character_data.time_played is minutes) AND progressed or demonstrated
-// activity through existing player event logs. Idle logins do not count.
-constexpr uint32 GuildActivityMinAccounts = 6;
-constexpr uint32 GuildActivityMinLevel = 46;
-constexpr uint32 GuildActivityMinMinutes = 120;
-constexpr uint32 GuildActivityWindowDays = 7;
+// A guild's private instances stay open when the configured number of distinct
+// forum accounts meet the guild character level, playtime and progression requirements.
+// Idle logins do not count.
 // Gameplay event types (owner 2026-12-18): AA gain/purchase, level gain, NPC loot, handin, rez,
-// combine success, named/raid kills. Qualifying gameplay events at least 20 hours apart (two sittings on different days).
+// combine success, named/raid kills. Gameplay events must span the configured interval.
 constexpr const char* GuildActivityEventTypes = "3,4,12,14,22,30,33,45,46";
 // Zoning is required only as a continuity heartbeat.
 constexpr const char* GuildActivityRequiredLogTypes = "2,3,4,12,14,22,30,33,45,46";
 constexpr uint32 GuildActivityRequiredLogTypeCount = 10;
-constexpr uint32 GuildActivityEventMinSpreadHours = 20;
 constexpr uint32 GuildActivityZoningEvent = 2;
 
-// Shell-guild flag: over the last GuildShellWindowDays, if host-guild members made up less than
-// GuildShellMinMemberPercent of raid boss kill participants (at least GuildShellMinKills kills),
-// staff are alerted. Flag only; nothing is locked.
-constexpr uint32 GuildShellWindowDays = 30;
-constexpr uint32 GuildShellMinKills = 3;
-constexpr uint32 GuildShellMinMemberPercent = 90;
+// The staff shell flag reflects host guild participation during the configured raid kill window.
 
 std::string StaffReason(Database& database, const std::string& reason)
 {
@@ -261,7 +247,7 @@ GuildCreationAttemptResult RecordGuildCreationAttempt(Database& database, uint32
 		"NOT EXISTS (SELECT 1 FROM guild_creation_attempts WHERE ip = {1} AND warn_repeated_ip = 1 "
 		"     AND attempted_at > UNIX_TIMESTAMP() - {5})",
 		account_id, ip, escaped_name, static_cast<int>(blocked_name),
-		GuildSelfServiceCooldown, alert_interval), false);
+		GuildPolicy::SelfServiceCooldownSeconds(), alert_interval), false);
 	if (!result.Success() || result.RowCount() != 1) {
 		return GuildCreationAttemptResult::Failed;
 	}
@@ -285,20 +271,21 @@ GuildCreationAttemptResult RecordGuildCreationAttempt(Database& database, uint32
 		GuildCreationAttemptResult::Recorded : GuildCreationAttemptResult::Failed;
 }
 
-const char* GuildCreationEligibilityError(Database& database, int forum_id, const std::string& forum_name)
+std::string GuildCreationEligibilityError(Database& database, int forum_id, const std::string& forum_name)
 {
 	if (forum_name.empty() && forum_id == 0) {
 		return "Link your game account to a forum account before creating a guild.";
 	}
+	const auto minimum_level = GuildPolicy::CreationMinLevel();
 	auto eligible = database.QueryDatabase(fmt::format(
 		"SELECT 1 FROM account a JOIN character_data c ON c.account_id = a.id "
 		"WHERE {} AND c.level >= {} AND c.is_deleted = 0 LIMIT 1",
-		ForumLinkCondition("a", forum_id, forum_name), BaseGuildManager::GuildCreationMinLevel), false);
+		ForumLinkCondition("a", forum_id, forum_name), minimum_level), false);
 	if (!eligible.Success()) {
 		return "Unable to check your guild creation eligibility. Please try again.";
 	}
-	return eligible.RowCount() != 0 ? nullptr :
-		"Your forum account needs a level 25 or higher character on a linked game account.";
+	return eligible.RowCount() != 0 ? std::string{} :
+		fmt::format("Your forum account needs a level {} or higher character on a linked game account.", minimum_level);
 }
 
 bool ValidGuildName(const std::string& name)
@@ -690,7 +677,7 @@ bool BaseGuildManager::ExpirePendingGuildRequests()
 		return false;
 	}
 	const auto due = fmt::format("status = 'pending' AND requested_at <= UNIX_TIMESTAMP() - {}",
-		GuildRequestReviewWindow);
+		GuildPolicy::RequestReviewWindowSeconds());
 	auto outstanding = m_db->QueryDatabase(fmt::format(
 		"SELECT EXISTS(SELECT 1 FROM guild_creation_requests WHERE {0}) "
 		"OR EXISTS(SELECT 1 FROM guild_disband_requests WHERE {0})", due), false);
@@ -816,9 +803,8 @@ std::string BaseGuildManager::GuildCreationEligibility(uint32 account_id) const
 		return "Unable to check your guild creation eligibility. Please try again.";
 	}
 	auto row = *result.begin();
-	const auto error = GuildCreationEligibilityError(*m_db, std::max(0, std::atoi(row[0])),
+	return GuildCreationEligibilityError(*m_db, std::max(0, std::atoi(row[0])),
 		m_db->Escape(row[1] ? row[1] : ""));
-	return error ? error : std::string{};
 }
 
 bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id, uint32 ip,
@@ -888,7 +874,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 	const auto forum_name = m_db->Escape(normalized_forum_name);
 	const auto linked_account = ForumLinkCondition("a", forum_id, forum_name);
 	if (!disband) {
-		if (const auto* error = GuildCreationEligibilityError(*m_db, forum_id, forum_name)) {
+		if (const auto error = GuildCreationEligibilityError(*m_db, forum_id, forum_name); !error.empty()) {
 			message = error;
 			return false;
 		}
@@ -918,7 +904,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 				"WHERE r.status = 'rejected' AND r.reviewed_at > UNIX_TIMESTAMP() - {0} "
 				"AND (r.account_id = {1} OR r.ip = {2} OR {3}) "
 				"ORDER BY r.reviewed_at DESC LIMIT 1",
-				GuildCreationRejectionCooldown, account_id, ip, linked_account));
+				GuildPolicy::CreationRejectionCooldownSeconds(), account_id, ip, linked_account));
 			if (!rejected.Success()) {
 				message = "Could not check the guild request cooldown. Please try again.";
 				return false;
@@ -936,7 +922,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 		"WHERE h.changed_at > UNIX_TIMESTAMP() - {0} AND "
 		"(h.account_id = {1} OR h.ip = {2} OR {3} OR {4}) "
 		"ORDER BY h.changed_at DESC LIMIT 1",
-		GuildSelfServiceCooldown, account_id, ip,
+		GuildPolicy::SelfServiceCooldownSeconds(), account_id, ip,
 		ForumLinkCondition("h", forum_id, forum_name), linked_account));
 	if (!cooldown.Success()) {
 		message = "Could not check the guild request cooldown. Please try again.";
@@ -950,8 +936,8 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 		} else if (Strings::ToUnsignedInt(row[2])) {
 			scope = "forum account";
 		}
-		message = fmt::format("Your {} is on the seven-day guild request cooldown. Try again in {}.",
-			scope, Strings::SecondsToTime(std::atoi(row[0])));
+		message = fmt::format("Your {} is on the {}-day guild request cooldown. Try again in {}.",
+			scope, GuildPolicy::SelfServiceCooldownDays(), Strings::SecondsToTime(std::atoi(row[0])));
 		return false;
 	}
 
@@ -999,7 +985,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 			"SELECT id FROM guild_disband_requests WHERE id = {} AND guild_id = {} AND character_id = {} "
 			"AND account_id = {} AND ip = {} AND status = 'pending' "
 			"AND requested_at > UNIX_TIMESTAMP() - {} FOR UPDATE",
-			request_id, guild_id, character_id, account_id, ip, GuildRequestReviewWindow));
+			request_id, guild_id, character_id, account_id, ip, GuildPolicy::RequestReviewWindowSeconds()));
 		if (!pending.Success() || pending.RowCount() != 1) {
 			message = "That guild disband request is no longer pending.";
 			return false;
@@ -1123,7 +1109,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 			"AND r.guild_name = '{}' AND r.pending_guild_id IS NOT NULL "
 			"AND r.requested_at > UNIX_TIMESTAMP() - {} FOR UPDATE",
 			linked_account, reviewer_character_id, reviewer_account_id, static_cast<int>(AccountStatus::GMAdmin),
-			request_id, character_id, account_id, ip, escaped_name, GuildRequestReviewWindow));
+			request_id, character_id, account_id, ip, escaped_name, GuildPolicy::RequestReviewWindowSeconds()));
 		if (!pending.Success() || pending.RowCount() != 1) {
 			message = "A GM administrator must approve a pending guild creation request.";
 			return false;
@@ -1159,7 +1145,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 			"UPDATE guild_disband_requests SET status = 'approved', reviewed_at = UNIX_TIMESTAMP(), "
 			"reviewer_character_id = {}, discord_notice_pending = 0 WHERE id = {} AND status = 'pending' "
 			"AND requested_at > UNIX_TIMESTAMP() - {}",
-			reviewer_character_id, request_id, GuildRequestReviewWindow)).RowsAffected() == 1 :
+			reviewer_character_id, request_id, GuildPolicy::RequestReviewWindowSeconds())).RowsAffected() == 1 :
 		query(fmt::format("INSERT INTO guild_members (char_id, guild_id, rank, public_note) VALUES ({}, {}, {}, '')",
 			character_id, guild_id, GUILD_LEADER)).Success() &&
 		query(fmt::format("UPDATE guilds SET raid_enabled = 1 WHERE id = {}", guild_id)).Success() &&
@@ -1171,7 +1157,7 @@ bool BaseGuildManager::ChangePlayerGuild(uint32 character_id, uint32 account_id,
 			"r.discord_review_notice_pending = 1, r.discord_pending_count = pending.total - 1, "
 			"r.discord_notice_queued_at = CURRENT_TIMESTAMP(6) "
 			"WHERE r.id = {} AND r.status = 'pending' AND r.requested_at > UNIX_TIMESTAMP() - {}",
-			guild_id, reviewer_character_id, request_id, GuildRequestReviewWindow)).RowsAffected() == 1;
+			guild_id, reviewer_character_id, request_id, GuildPolicy::RequestReviewWindowSeconds())).RowsAffected() == 1;
 	if (!saved || !query(record).Success() || !transaction.Commit()) {
 		if (!disband) {
 			LocalDeleteGuild(guild_id);
@@ -1202,7 +1188,7 @@ bool BaseGuildManager::ReviewPlayerGuildCreation(uint32 request_id, uint32 guild
 		"SELECT r.guild_name, r.character_id, r.account_id, r.ip, a.forum_id, LOWER(TRIM(a.forum_name)) "
 		"FROM guild_creation_requests r LEFT JOIN account a ON a.id = r.account_id "
 		"WHERE r.id = {} AND r.pending_guild_id = {} AND r.requested_at > UNIX_TIMESTAMP() - {}",
-		request_id, guild_id, GuildRequestReviewWindow), false);
+		request_id, guild_id, GuildPolicy::RequestReviewWindowSeconds()), false);
 	if (!result.Success() || result.RowCount() != 1) {
 		return false;
 	}
@@ -1232,7 +1218,7 @@ bool BaseGuildManager::ReviewPlayerGuildCreation(uint32 request_id, uint32 guild
 		"WHERE r.id = {} AND r.pending_guild_id = {} AND r.requested_at > UNIX_TIMESTAMP() - {} "
 		"AND a.id <> r.account_id AND COALESCE({}, 0) = 0",
 		reviewer_character_id, reviewer_account_id, static_cast<int>(AccountStatus::GMAdmin), request_id,
-		guild_id, GuildRequestReviewWindow, ForumLinkCondition("a", forum_id, forum_name)), false);
+		guild_id, GuildPolicy::RequestReviewWindowSeconds(), ForumLinkCondition("a", forum_id, forum_name)), false);
 	if (!rejected.Success() || rejected.RowsAffected() != 1) {
 		message = "An independent GM administrator must review this request before it expires.";
 		return false;
@@ -1264,7 +1250,7 @@ bool BaseGuildManager::ReviewPlayerGuildDisband(uint32 request_id, uint32 review
 			"r.discord_notice_pending = 0 WHERE r.id = {} AND r.status = 'pending' "
 			"AND r.requested_at > UNIX_TIMESTAMP() - {}",
 			reviewer_character_id, reviewer_account_id, static_cast<int>(AccountStatus::GMAdmin),
-			request_id, GuildRequestReviewWindow), false);
+			request_id, GuildPolicy::RequestReviewWindowSeconds()), false);
 		if (!result.Success() || result.RowsAffected() != 1) {
 			return false;
 		}
@@ -1275,7 +1261,7 @@ bool BaseGuildManager::ReviewPlayerGuildDisband(uint32 request_id, uint32 review
 	auto result = m_db->QueryDatabase(fmt::format(
 		"SELECT guild_id, character_id, account_id, ip FROM guild_disband_requests "
 		"WHERE id = {} AND status = 'pending' AND requested_at > UNIX_TIMESTAMP() - {}",
-		request_id, GuildRequestReviewWindow), false);
+		request_id, GuildPolicy::RequestReviewWindowSeconds()), false);
 	if (!result.Success() || result.RowCount() != 1) {
 		return false;
 	}
@@ -1519,9 +1505,9 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 		"FROM guild_members gm JOIN character_data c ON c.id = gm.char_id AND c.is_deleted = 0 "
 		"WHERE gm.guild_id > 1").Success() ||
 		!query(fmt::format("DELETE FROM character_activity_daily WHERE day < UNIX_TIMESTAMP() DIV 86400 - {}",
-			GuildActivityWindowDays + 1)).Success() ||
+			static_cast<int64>(GuildPolicy::ActivityWindowDays()) + 1)).Success() ||
 		!query(fmt::format("DELETE FROM guild_instance_boss_kills WHERE killed_at < UNIX_TIMESTAMP() - {}",
-			GuildShellWindowDays * GuildAbandonmentDay)).Success()) {
+			static_cast<int64>(GuildPolicy::ShellWindowDays()) * GuildAbandonmentDay)).Success()) {
 		return false;
 	}
 
@@ -1530,24 +1516,25 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 	auto event_settings = query(fmt::format(
 		"SELECT COUNT(*) FROM player_event_log_settings WHERE id IN ({}) "
 		"AND event_enabled = 1 AND (retention_days = 0 OR retention_days >= {})",
-		GuildActivityRequiredLogTypes, GuildActivityWindowDays));
+		GuildActivityRequiredLogTypes, GuildPolicy::ActivityWindowDays()));
 	if (!event_settings.Success() || event_settings.RowCount() != 1 ||
 		Strings::ToUnsignedInt((*event_settings.begin())[0]) != GuildActivityRequiredLogTypeCount) {
+		const auto reason = fmt::format("Required player event logs are disabled or retained for less than {} days.", GuildPolicy::ActivityWindowDays());
 		if (skip_reason) {
-			*skip_reason = "Required player event logs are disabled or retained for less than seven days.";
+			*skip_reason = reason;
 		}
-		Log(Logs::General, Logs::Guilds, "Guild activity check skipped: required player event logs are disabled or retained for less than seven days.");
+		Log(Logs::General, Logs::Guilds, "Guild activity check skipped: %s", reason.c_str());
 		return false;
 	}
 
-	// The oldest retained zoning row must reach back at least six days, and the
+	// The oldest retained zoning row must cover the configured activity window minus one day, and the
 	// event pipeline must still be producing zoning rows in the last 24 hours.
 	auto continuity = query(fmt::format(
 		"SELECT COALESCE((SELECT MIN(created_at) FROM player_event_logs FORCE INDEX (event_created_at) "
 		"WHERE event_type_id = {0}) <= NOW() - INTERVAL {1} DAY, 0), "
 		"EXISTS (SELECT 1 FROM player_event_logs FORCE INDEX (event_created_at) "
 		"WHERE event_type_id = {0} AND created_at >= NOW() - INTERVAL 1 DAY AND created_at <= NOW())",
-		GuildActivityZoningEvent, GuildActivityWindowDays - 1));
+		GuildActivityZoningEvent, GuildPolicy::ActivityWindowDays() - 1));
 	if (!continuity.Success() || continuity.RowCount() != 1 ||
 		Strings::ToUnsignedInt((*continuity.begin())[0]) == 0 ||
 		Strings::ToUnsignedInt((*continuity.begin())[1]) == 0) {
@@ -1583,8 +1570,8 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 		"LEFT JOIN (SELECT guild_id, COUNT(*) AS kills, SUM(participants) AS participants, SUM(host_members) AS host_members "
 		"FROM guild_instance_boss_kills GROUP BY guild_id) k ON k.guild_id = g.id "
 		"WHERE g.id > 1",
-		GuildActivityMinLevel, GuildActivityWindowDays, GuildActivityMinMinutes,
-		GuildActivityEventTypes, GuildActivityEventMinSpreadHours));
+		GuildPolicy::ActivityMinLevel(), GuildPolicy::ActivityWindowDays(), GuildPolicy::ActivityMinMinutes(),
+		GuildActivityEventTypes, GuildPolicy::ActivityEventMinSpreadHours()));
 	if (!guilds.Success()) {
 		return false;
 	}
@@ -1603,9 +1590,9 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 
 		// Server-assigned guilds are staff-run and exempt, as they are from abandonment.
 		const bool server_assigned = Strings::ToUnsignedInt(row[9]) != 0;
-		const bool eligible = accounts >= GuildActivityMinAccounts || server_assigned;
-		const bool shell = kills >= GuildShellMinKills && participants > 0 &&
-			static_cast<uint64>(host_members) * 100 < static_cast<uint64>(participants) * GuildShellMinMemberPercent;
+		const bool eligible = accounts >= GuildPolicy::ActivityMinAccounts() || server_assigned;
+		const bool shell = kills >= GuildPolicy::ShellMinKills() && participants > 0 &&
+			static_cast<uint64>(host_members) * 100 < static_cast<uint64>(participants) * GuildPolicy::ShellMinMemberPercent();
 		const bool changed = !new_row && (eligible != was_eligible || shell != was_shell);
 
 		if (!query(fmt::format(
@@ -1624,8 +1611,8 @@ bool BaseGuildManager::CheckGuildActivity(std::vector<GuildAbandonmentBroadcast>
 		if (RuleB(Quarm, EnableGuildActivityGate) && !new_row && eligible != was_eligible) {
 			broadcasts.push_back({guild_id, eligible
 				? fmt::format("Druzzil Ro's voice echoes in your mind. 'The thread of {} has grown strong again. Your guild's planar instances are open.'", guild_name)
-				: fmt::format("Druzzil Ro's voice echoes in your mind. 'The thread of {} has grown thin. Your guild's planar instances are sealed until at least {} members on separate accounts, level {} or higher, have each played {} hours and demonstrated activity in the last {} days.'",
-					guild_name, GuildActivityMinAccounts, GuildActivityMinLevel, GuildActivityMinMinutes / 60, GuildActivityWindowDays)});
+				: fmt::format("Druzzil Ro's voice echoes in your mind. 'The thread of {} has grown thin. Your guild's planar instances are sealed until at least {} members on separate accounts, level {} or higher, have each played {} minutes and demonstrated activity in the last {} days.'",
+					guild_name, GuildPolicy::ActivityMinAccounts(), GuildPolicy::ActivityMinLevel(), GuildPolicy::ActivityMinMinutes(), GuildPolicy::ActivityWindowDays())});
 		}
 	}
 	if (skip_reason) {
@@ -1696,7 +1683,7 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 		"SELECT g.id, g.name, g.leader, COALESCE(c.name, CONCAT('Character ID ', g.leader)), "
 		"GREATEST(COALESCE(IF(c.id IS NULL OR c.is_deleted <> 0, COALESCE(w.first_seen, UNIX_TIMESTAMP()), c.last_login), 0), "
 		"g.abandonment_started_at), "
-		"COALESCE(n.stage, 0), g.abandonment_started_at "
+		"COALESCE(n.stage, 0), g.abandonment_started_at, COALESCE(n.leader_last_login, 0) "
 		"FROM guilds g "
 		"LEFT JOIN character_data c ON c.id = g.leader "
 		"LEFT JOIN guild_orphan_warnings w ON w.guild_id = g.id AND w.leader_id = g.leader AND w.resolved_at IS NULL "
@@ -1709,6 +1696,8 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 	}
 
 	const auto now = static_cast<uint32>(time(nullptr));
+	const auto inactivity_days = GuildPolicy::AbandonmentDays();
+	const auto delete_days = inactivity_days + 1;
 	std::vector<uint32> expired;
 	for (auto row : guilds) {
 		const auto guild_id = Strings::ToUnsignedInt(row[0]);
@@ -1718,15 +1707,17 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 		const auto last_login = Strings::ToUnsignedInt(row[4]);
 		const auto stage = Strings::ToUnsignedInt(row[5]);
 		const auto started_at = Strings::ToUnsignedInt(row[6]);
+		const auto previous_notice_clock = Strings::ToUnsignedInt(row[7]);
 		const auto days = last_login != 0 && now > last_login ? (now - last_login) / GuildAbandonmentDay : 0;
 
-		if (days >= GuildAbandonmentDeleteDays) {
+		if (days >= delete_days) {
 			expired.push_back(guild_id);
 			continue;
 		}
 
 		uint32 new_stage = 0;
-		for (const auto threshold : GuildAbandonmentWarningDays) {
+		for (const auto offset : GuildAbandonmentWarningOffsets) {
+			const auto threshold = GuildPolicy::AbandonmentWarningDay(inactivity_days, offset);
 			if (days >= threshold) {
 				new_stage = threshold;
 			}
@@ -1734,7 +1725,8 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 
 		if (new_stage == 0) {
 			if (stage != 0 && query(fmt::format(
-				"DELETE FROM guild_abandonment_notices WHERE guild_id = {}", guild_id)).RowsAffected() == 1) {
+				"DELETE FROM guild_abandonment_notices WHERE guild_id = {}", guild_id)).RowsAffected() == 1 &&
+				previous_notice_clock != last_login) {
 				broadcasts.push_back({guild_id, fmt::format(
 					"{} has returned. {} is no longer at risk of being disbanded.", leader_name, guild_name)});
 			}
@@ -1744,6 +1736,8 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 			continue;
 		}
 		// Record the stage first; broadcast only if this check is the one that moved it.
+		const bool notify_staff = new_stage == GuildPolicy::AbandonmentWarningDay(inactivity_days, 20) ||
+			new_stage == GuildPolicy::AbandonmentWarningDay(inactivity_days, 5);
 		auto moved = query(fmt::format(
 			"INSERT INTO guild_abandonment_notices (guild_id, leader_id, leader_last_login, stage, stage_at, discord_notice_pending) "
 			"SELECT {0}, {1}, {2}, {3}, UNIX_TIMESTAMP(), {4} FROM guilds "
@@ -1751,11 +1745,11 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 			"ON DUPLICATE KEY UPDATE leader_id = VALUES(leader_id), leader_last_login = VALUES(leader_last_login), "
 			"discord_notice_pending = IF(stage <> VALUES(stage), VALUES(discord_notice_pending), discord_notice_pending), "
 			"stage_at = IF(stage <> VALUES(stage), VALUES(stage_at), stage_at), stage = VALUES(stage)",
-			guild_id, leader_id, last_login, new_stage, new_stage == 100 || new_stage == 115 ? 1 : 0, started_at));
+			guild_id, leader_id, last_login, new_stage, notify_staff ? 1 : 0, started_at));
 		if (!moved.Success() || moved.RowsAffected() == 0) {
 			continue;
 		}
-		const auto days_left = GuildAbandonmentDeleteDays - new_stage;
+		const auto days_left = delete_days - new_stage;
 		broadcasts.push_back({guild_id, fmt::format(
 			"Your guild leader {} has not entered Norrath for {} days. If they do not return, or an officer does not "
 			"petition a GM for ownership, {} will be disbanded and all members removed in {} day{}.",
@@ -1777,7 +1771,13 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 			"AND NOT EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id) "
 			"AND NULLIF(GREATEST(COALESCE(IF(c.id IS NULL OR c.is_deleted <> 0, COALESCE(w.first_seen, UNIX_TIMESTAMP()), "
 			"c.last_login), 0), g.abandonment_started_at), 0) "
-			"<= UNIX_TIMESTAMP() - {} FOR UPDATE", guild_id, GuildAbandonmentDeleteDays * GuildAbandonmentDay));
+			"<= UNIX_TIMESTAMP() - GREATEST({}, "
+			"(GREATEST(1, COALESCE((SELECT CAST(rv.rule_value AS SIGNED) FROM rule_values rv "
+			"WHERE rv.ruleset_id = {} AND rv.rule_name = 'Quarm:GuildAbandonmentDays' LIMIT 1), "
+			"(SELECT CAST(rv.rule_value AS SIGNED) FROM rule_values rv JOIN rule_sets rs ON rs.ruleset_id = rv.ruleset_id "
+			"WHERE rs.name = 'default' AND rv.rule_name = 'Quarm:GuildAbandonmentDays' LIMIT 1), {})) + 1) * {}) FOR UPDATE",
+			guild_id, static_cast<uint64>(delete_days) * GuildAbandonmentDay,
+			RuleManager::Instance()->GetActiveRulesetID(), inactivity_days, GuildAbandonmentDay));
 		if (!guild.Success() || guild.RowCount() != 1) {
 			continue;
 		}
@@ -1793,7 +1793,7 @@ bool BaseGuildManager::CheckGuildAbandonment(std::vector<GuildAbandonmentBroadca
 				"INSERT INTO guild_staff_actions (guild_id, guild_name, action, old_leader_id, new_leader_id, "
 				"reviewer_character_id, reason, acted_at) VALUES ({}, '{}', 'abandoned', {}, 0, 0, "
 				"'Abandoned: leader inactive {} days', UNIX_TIMESTAMP())",
-				guild_id, m_db->Escape(guild_name), old_leader, GuildAbandonmentDeleteDays)).Success() &&
+				guild_id, m_db->Escape(guild_name), old_leader, delete_days)).Success() &&
 			query(fmt::format(
 				"UPDATE guild_orphan_warnings SET resolved_at = UNIX_TIMESTAMP(), discord_notice_pending = 0 "
 				"WHERE guild_id = {} AND resolved_at IS NULL", guild_id)).Success();
@@ -1873,7 +1873,8 @@ std::string BaseGuildManager::GetGuildAbandonmentNotice(uint32 guild_id)
 	}
 	auto row = *notice.begin();
 	const auto stage = Strings::ToUnsignedInt(row[0]);
-	const auto days_left = stage < GuildAbandonmentDeleteDays ? GuildAbandonmentDeleteDays - stage : 1;
+	const auto delete_days = GuildPolicy::AbandonmentDeleteDays();
+	const auto days_left = stage < delete_days ? delete_days - stage : 1;
 	return fmt::format(
 		"Your guild leader {} has not entered Norrath for {} days. If they do not return, or an officer does not "
 		"petition a GM for ownership, {} will be disbanded and all members removed in {} day{}.",

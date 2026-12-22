@@ -29,8 +29,10 @@
 #include "worlddb.h"
 #include "wguild_mgr.h"
 #include "world_config.h"
+#include "ucs.h"
 
 extern ZSList zoneserver_list;
+extern UCSConnection UCSLink;
 extern ClientList client_list;
 extern WorldGuildManager guild_mgr;
 
@@ -230,6 +232,7 @@ void EQEmuApiWorldDataService::reload(Json::Value& r, const std::vector<std::str
 				}
 				else if (c.opcode == ServerOP_ReloadRules) {
 					RuleManager::Instance()->LoadRules(&database, RuleManager::Instance()->GetActiveRuleset(), true);
+					UCSLink.SendPacket(pack);
 				}
 			}
 

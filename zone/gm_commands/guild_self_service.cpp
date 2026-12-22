@@ -1,4 +1,5 @@
 #include "../../common/name_filter.h"
+#include "../../common/guild_policy.h"
 #include "../client.h"
 #include "../guild_mgr.h"
 #include "../worldserver.h"
@@ -12,10 +13,10 @@ void command_guildform(Client* c, const Seperator* sep)
 		NameFilter::MinGuildNameLength, NameFilter::MaxGuildNameLength);
 	c->Message(Chat::White, "Staff titles are reserved. Inappropriate guild names may result in GM action.");
 	c->Message(Chat::White, "You must be unguilded and have a level %d or higher character on a game account linked to your forum account.",
-		BaseGuildManager::GuildCreationMinLevel);
-	c->Message(Chat::White, "You may lead one guild per forum account. A seven-day cooldown applies to your account, forum account, and IP.");
-	c->Message(Chat::White, "A GM rejection starts a 24-hour cooldown before you can submit another request.");
-	c->Message(Chat::White, "A request expires if a GM has not reviewed it after seven days.");
+		GuildPolicy::CreationMinLevel());
+	c->Message(Chat::White, "You may lead one guild per forum account. A %d-day cooldown applies to your account, forum account, and IP.", GuildPolicy::SelfServiceCooldownDays());
+	c->Message(Chat::White, "A GM rejection starts a %d-hour cooldown before you can submit another request.", GuildPolicy::CreationRejectionCooldownHours());
+	c->Message(Chat::White, "A request expires if a GM has not reviewed it after %d days.", GuildPolicy::RequestReviewWindowDays());
 	c->Message(Chat::White, "A guild leader cannot leave the guild or delete their character. Petition a GM to transfer leadership or disband the guild first.");
 	c->Message(Chat::White, "By submitting a guild name, you agree to these rules.");
 

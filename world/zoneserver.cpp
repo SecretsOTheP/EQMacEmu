@@ -1119,7 +1119,8 @@ void ZoneServer::HandleMessage(uint16 opcode, const EQ::Net::Packet& p) {
 	}
 	case ServerOP_ReloadRules: {
 		zoneserver_list.SendPacket(pack);
-		RuleManager::Instance()->LoadRules(&database, "default");
+		UCSLink.SendPacket(pack);
+		RuleManager::Instance()->LoadRules(&database, RuleManager::Instance()->GetActiveRuleset());
 		break;
 	}
 	case ServerOP_PlayerPetPushUpdate: {

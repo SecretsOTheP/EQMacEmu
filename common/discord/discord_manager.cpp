@@ -3,6 +3,7 @@
 #include "../events/player_event_logs.h"
 #include "../database.h"
 #include "../guild_base.h"
+#include "../guild_policy.h"
 #include "../strings.h"
 
 #include <algorithm>
@@ -68,7 +69,7 @@ bool SendGuildCreationRequest(Database& database, uint32 request_id, uint32 guil
 		"ON {} "
 		"WHERE r.id = {} AND r.pending_guild_id = {} AND r.requested_at > UNIX_TIMESTAMP() - {} "
 		"ORDER BY member_char.name, member_char.id",
-		GuildNotificationLinkedAccounts, request_id, guild_id, BaseGuildManager::GuildRequestReviewWindow), false);
+		GuildNotificationLinkedAccounts, request_id, guild_id, GuildPolicy::RequestReviewWindowSeconds()), false);
 	if (!request.Success()) {
 		return false;
 	}
@@ -169,7 +170,7 @@ bool SendGuildCreationNotifications(Database& database)
 			message += fmt::format("{} joined {}. The reserved guild ID was released.\n",
 				EscapeGuildNotificationField(row[8]), EscapeGuildNotificationField(row[9]));
 		} else if (expired) {
-			message += "The request went seven days without GM review.\n";
+			message += "The request expired without GM review.\n";
 		} else {
 			message += fmt::format("**{} by:** {}\n", outcome, EscapeGuildNotificationField(row[6]));
 		}
@@ -358,7 +359,7 @@ bool SendGuildLeadershipNotifications(Database& database)
 		}
 	}
 
-	// Abandonment clock: staff see day 100 (clock started) and day 115 (last week).
+	// Abandonment clock: staff see the first and final-week warning stages.
 	auto abandoned = database.QueryDatabase(fmt::format(
 		"SELECT n.guild_id, g.name, COALESCE(c.name, CONCAT('Character ID ', n.leader_id)), n.stage, n.leader_last_login, "
 		"(SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = n.guild_id), TRIM(w.webhook_url) "
@@ -374,10 +375,10 @@ bool SendGuildLeadershipNotifications(Database& database)
 		const auto stage = Strings::ToUnsignedInt(row[3]);
 		const auto message = fmt::format(
 			"{}**Guild abandonment timer: {} days**\n\n**Guild:** {} (ID {})\n**Leader:** {}\n**Timer clock:** <t:{}:f>\n"
-			"**Members:** {}\nThe guild is deleted automatically at 121 days unless the leader logs in or a GM transfers ownership.\n"
+			"**Members:** {}\nThe guild is deleted automatically at {} days unless the leader logs in or a GM transfers ownership.\n"
 			"**GM commands:** `#guild roster {}` | `#guild set leader {} <member> <petition>`",
 			GuildNotificationDivider, stage, EscapeGuildNotificationField(row[1]), row[0], EscapeGuildNotificationField(row[2]),
-			Strings::ToUnsignedInt(row[4]), Strings::ToUnsignedInt(row[5]), row[0], row[0]);
+			Strings::ToUnsignedInt(row[4]), Strings::ToUnsignedInt(row[5]), GuildPolicy::AbandonmentDeleteDays(), row[0], row[0]);
 		if (!Discord::SendWebhookMessage(message, row[6])) {
 			return false;
 		}
@@ -413,9 +414,7 @@ bool SendGuildLeadershipNotifications(Database& database)
 	auto report_due = database.QueryDatabase(fmt::format(
 		"SELECT d.value, TRIM(w.webhook_url), (SELECT COUNT(DISTINCT day.`key`) FROM data_buckets day "
 		"WHERE day.`key` >= CONCAT('guild_activity_skipped_day:', DATE_FORMAT(STR_TO_DATE(d.value,'%Y-%m-%d') - INTERVAL 7 DAY,'%Y-%m-%d')) "
-		"AND day.`key` < CONCAT('guild_activity_skipped_day:', d.value)), "
-		"EXISTS (SELECT 1 FROM rule_values WHERE rule_name = 'Quarm:EnableGuildActivityGate' "
-		"AND LOWER(TRIM(rule_value)) IN ('true','1','on','yes')) FROM data_buckets d {}"
+		"AND day.`key` < CONCAT('guild_activity_skipped_day:', d.value)) FROM data_buckets d {}"
 		"WHERE d.`key` = 'guild_activity_report_due' AND CHAR_LENGTH(d.value) = 10 AND NOT EXISTS (SELECT 1 FROM data_buckets s "
 		"WHERE s.`key` = 'guild_activity_report_sent' AND s.value = d.value) LIMIT 1", webhook_join), false);
 	if (!report_due.Success()) {
@@ -425,7 +424,7 @@ bool SendGuildLeadershipNotifications(Database& database)
 		const std::string week = due[0] ? due[0] : "";
 		const std::string webhook_url = due[1] ? due[1] : "";
 		const auto skipped_days = Strings::ToUnsignedInt(due[2]);
-		const bool gate_enabled = Strings::ToUnsignedInt(due[3]) != 0;
+		const bool gate_enabled = RuleB(Quarm, EnableGuildActivityGate);
 		auto listed = database.QueryDatabase(std::string(
 			"SELECT s.guild_id, g.name, s.eligible, s.shell_flag, s.active_accounts, s.boss_kills, "
 			"s.boss_participants, s.boss_host_members, "
@@ -443,9 +442,9 @@ bool SendGuildLeadershipNotifications(Database& database)
 			const bool eligible = Strings::ToUnsignedInt(row[2]) != 0;
 			const bool shell = Strings::ToUnsignedInt(row[3]) != 0;
 			const auto accounts = Strings::ToUnsignedInt(row[4]);
-			std::string line = fmt::format("- **{}** (ID {}) | Active {}/6",
-				EscapeGuildNotificationField(row[1]), row[0], accounts);
-			if (eligible && accounts < 6) {
+			std::string line = fmt::format("- **{}** (ID {}) | Active {}/{}",
+				EscapeGuildNotificationField(row[1]), row[0], accounts, GuildPolicy::ActivityMinAccounts());
+			if (eligible && accounts < GuildPolicy::ActivityMinAccounts()) {
 				if (Strings::ToUnsignedInt(row[8]) != 0) {
 					line += " | Assigned (exempt)";
 				}
@@ -475,10 +474,12 @@ bool SendGuildLeadershipNotifications(Database& database)
 			"Activity enforcement: {}\n"
 			"Guilds: {} | Enabled: {} | Disabled: {} | Shell Flagged: {}\n"
 			"Check skipped {} days last week\n"
-			"Activity = 6 accounts with a 46+ guild character, "
-			"2h played and demonstrated activity in 7 days. Shell = members under 90% of raid boss participation over 30 days (3+ kills).\n",
-			GuildNotificationDivider, week, gate_enabled ? "ON" : "OFF (projected eligibility; instances remain accessible)",
-			open + sealed, open, sealed, flagged, skipped_days);
+			"Activity = {} accounts with a {}+ guild character, "
+			"{} minutes played and demonstrated activity in {} days. Shell = members under {}% of raid boss participation over {} days ({}+ kills).\n",
+			GuildNotificationDivider, week, gate_enabled ? "ON" : "OFF (projected eligibility; activity does not restrict access)",
+			open + sealed, open, sealed, flagged, skipped_days, GuildPolicy::ActivityMinAccounts(),
+			GuildPolicy::ActivityMinLevel(), GuildPolicy::ActivityMinMinutes(), GuildPolicy::ActivityWindowDays(),
+			GuildPolicy::ShellMinMemberPercent(), GuildPolicy::ShellWindowDays(), GuildPolicy::ShellMinKills());
 		const auto add_section = [&](const std::string& title, const std::vector<std::string>& lines) {
 			const auto heading = fmt::format("**{} ({})**\n", title, lines.size());
 			const auto continued = fmt::format("**{} (continued)**\n", title);
@@ -546,7 +547,7 @@ bool SendGuildLeadershipNotifications(Database& database)
 			fmt::format("**Previous leader:** {}\n", EscapeGuildNotificationField(row[4])) :
 			fmt::format("**Leader:** {} → {}\n", EscapeGuildNotificationField(row[4]), EscapeGuildNotificationField(row[5]));
 		message += fmt::format("**By:** {}\n**Petition or reason:** {}\n**When:** <t:{}:f>",
-			abandoned ? std::string("Automatic (121-day abandonment)") : EscapeGuildNotificationField(row[6]),
+			abandoned ? std::string("Automatic (abandonment)") : EscapeGuildNotificationField(row[6]),
 			EscapeGuildNotificationField(row[7]), Strings::ToUnsignedInt(row[8]));
 		if (!Discord::SendWebhookMessage(message, row[9])) {
 			return false;

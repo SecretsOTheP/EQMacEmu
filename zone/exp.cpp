@@ -28,6 +28,7 @@
 #include "guild_mgr.h"
 #include "mob.h"
 #include "raids.h"
+#include "../common/guild_policy.h"
 
 #include "queryserv.h"
 #include "worldserver.h"
@@ -1005,8 +1006,8 @@ void Client::SetLevel(uint8 set_level, bool command)
 	Save();
 
 	const auto previous_best = std::max(original_level, original_highest_level);
-	const bool unlocked = previous_best < Raid::GuildInstanceLeaderMinLevel &&
-		set_level >= Raid::GuildInstanceLeaderMinLevel;
+	const auto unlock_level = GuildPolicy::InstanceLeaderMinLevel();
+	const bool unlocked = previous_best < unlock_level && set_level >= unlock_level;
 	const auto guild_id = GuildID();
 	if (unlocked && guild_id > 1 && guild_id != GUILD_NONE &&
 	    guild_mgr.IsGuildLeader(guild_id, CharacterID()) && guild_mgr.IsGuildRaidEnabled(guild_id)) {

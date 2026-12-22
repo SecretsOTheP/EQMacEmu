@@ -45,9 +45,7 @@ public:
 	bool	ChangePlayerGuild(uint32 character_id, uint32 account_id, uint32 ip,
 	                         const std::string& name, uint32 disband_id, std::string& message,
 	                         uint32 request_id = 0, uint32 reviewer_character_id = 0, uint32 reviewer_account_id = 0);
-	static constexpr int GuildCreationMinLevel = 25;
 	std::string GuildCreationEligibility(uint32 account_id) const;
-	static constexpr int GuildRequestReviewWindow = 7 * 24 * 60 * 60;
 	bool	ExpirePendingGuildRequests();
 	bool	ReservePendingGuildCreationIds();
 	bool	ReviewPlayerGuildCreation(uint32 request_id, uint32 guild_id, uint32 reviewer_character_id,

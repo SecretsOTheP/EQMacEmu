@@ -27,6 +27,7 @@
 #include "guild_mgr.h"
 #include "mob.h"
 #include "raids.h"
+#include "../common/guild_policy.h"
 #include "string_ids.h"
 
 #include "worldserver.h"
@@ -579,13 +580,13 @@ bool Raid::MessageGuildInstanceLeaderLevelRequired(Client& client, uint32 guild_
 		"SELECT 1 FROM guilds g "
 		"JOIN character_data leader ON leader.id = g.leader AND leader.is_deleted = 0 "
 		"WHERE g.id = {} AND GREATEST(leader.level, leader.level2) < {}",
-		guild_id, GuildInstanceLeaderMinLevel));
+		guild_id, GuildPolicy::InstanceLeaderMinLevel()));
 	if (!below_required_level.Success() || below_required_level.RowCount() == 0) {
 		return false;
 	}
 
 	client.Message(Chat::Red, "Druzzil Ro's voice echoes in your mind. 'I cannot open this guild's instance until its leader reaches level %u.'",
-		static_cast<unsigned>(GuildInstanceLeaderMinLevel));
+		static_cast<unsigned>(GuildPolicy::InstanceLeaderMinLevel()));
 	return true;
 }
 
@@ -610,8 +611,9 @@ bool Raid::CheckGuildActivity(uint32 guild_id, Client* client, bool allow_on_err
 	if (client) {
 		const auto active = activity.RowCount() == 0 ? 0 : Strings::ToUnsignedInt((*activity.begin())[1]);
 		client->Message(Chat::Red, "Druzzil Ro's voice echoes in your mind. 'This guild's thread is too thin to hold its own planes. "
-			"At least 6 members on separate accounts, level 46 or higher, must each play 2 hours and demonstrate activity within 7 days. "
-			"Active now: %u. The check runs daily at 6 AM.'", active);
+			"At least %u members on separate accounts, level %d or higher, must each play %d minutes and demonstrate activity within %d days. "
+			"Active now: %u. The check runs daily at 6 AM.'", GuildPolicy::ActivityMinAccounts(),
+			GuildPolicy::ActivityMinLevel(), GuildPolicy::ActivityMinMinutes(), GuildPolicy::ActivityWindowDays(), active);
 	}
 	return false;
 }
@@ -638,9 +640,9 @@ void Raid::MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint
 	if (MessageGuildInstanceLeaderLevelRequired(client, guild_id, zone_id)) {
 		return;
 	}
-	if (client.GetLevel() < GuildInstancePlayerMinLevel) {
+	if (client.GetLevel() < GuildPolicy::InstancePlayerMinLevel()) {
 		client.Message(Chat::Red, "You must be level %u to enter a guild instance.",
-			static_cast<unsigned>(GuildInstancePlayerMinLevel));
+			static_cast<unsigned>(GuildPolicy::InstancePlayerMinLevel()));
 		return;
 	}
 	if (guild_id <= 1 || guild_id == GUILD_NONE) {
@@ -668,7 +670,7 @@ void Raid::MessageGuildInstanceEntryDenied(Client& client, uint32 guild_id, uint
 		return;
 	}
 	client.Message(Chat::Red, "Your raid needs two online characters at level %u or higher. At least one must belong to the host guild.",
-		static_cast<unsigned>(GuildInstancePlayerMinLevel));
+		static_cast<unsigned>(GuildPolicy::InstancePlayerMinLevel()));
 }
 
 static bool GuildInstanceCharacterEligible(uint32 character_id, uint32 guild_id, bool require_host_member)
@@ -683,7 +685,7 @@ static bool GuildInstanceCharacterEligible(uint32 character_id, uint32 guild_id,
 		"LEFT JOIN guild_activity_status gas ON gas.guild_id = g.id "
 		"WHERE g.id = {} AND g.raid_enabled <> 0 AND (gm.guild_id IS NULL OR gm.guild_id <> 1){} "
 		"AND ({} OR gas.eligible <> 0 OR EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id)) LIMIT 1",
-		Raid::GuildInstanceLeaderMinLevel, character_id, Raid::GuildInstancePlayerMinLevel, guild_id, member_filter, !RuleB(Quarm, EnableGuildActivityGate)));
+		GuildPolicy::InstanceLeaderMinLevel(), character_id, GuildPolicy::InstancePlayerMinLevel(), guild_id, member_filter, !RuleB(Quarm, EnableGuildActivityGate)));
 	return eligible.Success() && eligible.RowCount() == 1;
 }
 
@@ -707,7 +709,7 @@ bool Raid::IsTimekeeperManagedInstance(uint32 zone_id)
 bool Raid::CanEnterGuildInstance(Client& client, uint32 guild_id, uint32 zone_id)
 {
 	if (guild_id <= 1 || guild_id == GUILD_NONE || client.GuildID() == 1 ||
-		client.GetLevel() < GuildInstancePlayerMinLevel) {
+		client.GetLevel() < GuildPolicy::InstancePlayerMinLevel()) {
 		return false;
 	}
 
@@ -792,7 +794,7 @@ bool Raid::CanRaidEngageRaidTarget(uint32 guild_id, uint32, uint32 character_id)
 		"LEFT JOIN guild_members gm ON gm.char_id = c.id "
 		"WHERE rm.raidid = {} AND (gm.guild_id IS NULL OR gm.guild_id <> 1) "
 		"AND ({} OR gas.eligible <> 0 OR EXISTS (SELECT 1 FROM account fa WHERE fa.force_guild_id = g.id))",
-		guild_id, GuildInstanceLeaderMinLevel, GuildInstancePlayerMinLevel, GetID(), !RuleB(Quarm, EnableGuildActivityGate)));
+		guild_id, GuildPolicy::InstanceLeaderMinLevel(), GuildPolicy::InstancePlayerMinLevel(), GetID(), !RuleB(Quarm, EnableGuildActivityGate)));
 	if (!online.Success()) {
 		return false;
 	}
