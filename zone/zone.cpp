@@ -3390,7 +3390,8 @@ bool Zone::CanClientEngage(Client* initiator, Mob* target)
 
 bool Zone::CanDoCombat(Mob* current, Mob* other, bool process)
 {
-	if (current && other && zone->GetGuildID() != GUILD_NONE)
+	// Every check in this block only boots players, so skip it when booting is off.
+	if (current && other && zone->GetGuildID() != GUILD_NONE && RuleB(Quarm, AllowGuildInstanceBoot))
 	{
 		if (current->IsClient() && current->CastToClient()->InstanceBootGraceTimerExpired())
 		{
