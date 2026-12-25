@@ -3090,6 +3090,19 @@ void Client::Handle_OP_CastSpell(const EQApplicationPacket *app)
 					int32 casttime_ = item->CastTime_ != 0 && zone->GetGuildID() == 1
 						? item->CastTime_ // PvP-only cast time override
 						: item->CastTime; // normal cast time
+					// These instant Yaulp clicks retain their original eligibility requirements.
+					if (item->ID == 1444 || item->ID == 4564 || item->ID == 25024) {
+						if (GetLevel() < item->Click.Level2) {
+							Message(Chat::White, "Error: level not high enough.");
+							InterruptSpell(castspell->spell_id);
+							return;
+						}
+						if (!item->IsEquipable(GetBaseRace(), GetClass()) || (item->Deity && !(item->Deity & GetDeityBit()))) {
+							Message(Chat::White, "Error: you cannot use this item's effect.");
+							InterruptSpell(castspell->spell_id);
+							return;
+						}
+					}
 					// Clickies with 0 casttime and expendable items had no level or regeant requirement on AK. Also, -1 casttime was instant cast.
 					if(casttime_ <= 0 || inst->IsExpendable())
 					{

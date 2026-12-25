@@ -1401,6 +1401,7 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 
 	// if this was cast from an inventory slot, check out the item that's there
 	int16 DeleteChargeFromSlot = -1;
+	bool preserve_potion_charge = false;
 
 	if(IsClient() && ((slot == CastingSlot::Item && !IsBardSong(spell_id)))
 		&& inventory_slot != 0xFFFFFFFF)	// 10 is an item
@@ -1413,8 +1414,12 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 			int16 charges = inst->GetItem()->MaxCharges;
 
 			if(charges > -1) {	// charged item, expend a charge
-				Log(Logs::Detail, Logs::Spells, "Spell %d: Consuming a charge from item %s (%d) which had %d/%d charges.", spell_id, inst->GetItem()->Name, inst->GetItem()->ID, inst->GetCharges(), inst->GetItem()->MaxCharges);
+				Log(Logs::Detail, Logs::Spells, "Spell %d: Pending charge from item %s (%d) which had %d/%d charges.", spell_id, inst->GetItem()->Name, inst->GetItem()->ID, inst->GetCharges(), inst->GetItem()->MaxCharges);
 				DeleteChargeFromSlot = inventory_slot;
+				// Buff potions only expend a charge if the buff actually lands.
+				preserve_potion_charge = inst->GetItem()->ItemType == EQ::item::ItemTypePotion &&
+					IsBuffSpell(spell_id) && (spells[spell_id].targettype == ST_Self ||
+					(spells[spell_id].targettype == ST_Target && IsBeneficialSpell(spell_id)));
 			} else {
 				Log(Logs::Detail, Logs::Spells, "Spell %d: Cast from unlimited charge item %s (%d) (%d charges)", spell_id, inst->GetItem()->Name, inst->GetItem()->ID, inst->GetItem()->MaxCharges);
 			}
@@ -1428,7 +1433,9 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 	}
 
 	// we're done casting, now try to apply the spell
-	if (!SpellFinished(spell_id, spell_target, slot, mana_used, inventory_slot, resist_adjust))
+	bool buff_applied = false;
+	if (!SpellFinished(spell_id, spell_target, slot, mana_used, inventory_slot, resist_adjust, false, false, -1,
+		preserve_potion_charge ? &buff_applied : nullptr))
 	{
 		Log(Logs::Detail, Logs::Spells, "Casting of %d canceled: SpellFinished returned false.", spell_id);
 		if (interrupt_message > 0)
@@ -1454,7 +1461,7 @@ void Mob::CastedSpellFinished(uint16 spell_id, uint32 target_id, CastingSlot slo
 		}
 	}
 
-	if(DeleteChargeFromSlot >= 0)
+	if(DeleteChargeFromSlot >= 0 && (!preserve_potion_charge || buff_applied))
 		CastToClient()->DeleteItemInInventory(DeleteChargeFromSlot, 1, true);
 
 	//
@@ -1999,7 +2006,7 @@ bool Mob::DetermineSpellTargets(uint16 spell_id, Mob *&spell_target, Mob *&ae_ce
 // we can't interrupt in this, or anything called from this!
 // if you need to abort the casting, return false
 bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, uint16 mana_used,
-						uint32 inventory_slot, int16 resist_adjust, bool isproc, bool isrecourse, int recourse_level)
+						uint32 inventory_slot, int16 resist_adjust, bool isproc, bool isrecourse, int recourse_level, bool* buff_applied)
 {
 	//EQApplicationPacket *outapp = nullptr;
 	Mob *ae_center = nullptr;
@@ -2148,6 +2155,69 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 	if (IsClient() && slot == CastingSlot::Item && IsBuffSpell(spell_id))
 		isproc = true;
 
+	// Item-specific durations preserve other sources of shared spells.
+	int buff_duration_override = 0;
+	if (IsClient() && slot == CastingSlot::Item && inventory_slot != 0xFFFFFFFF && !isrecourse) {
+		const auto* instance = CastToClient()->GetInv()[inventory_slot];
+		const auto* item = instance ? instance->GetItem() : nullptr;
+		if (item) {
+			struct ClickBuffDuration {
+				uint32 item_id;
+				uint16 spell_id;
+				int minutes;
+			};
+			static constexpr ClickBuffDuration durations[] = {
+				{28920, 2980, 60}, // Twilight Shroud
+				{26604, 2978, 60}, // Koadic's Robe of Heightened Focus
+				{30566, 2978, 60}, // Shawl of Awakenings
+				{28104, 3107, 60}, // Fervid Gloves of the Warder
+				{28661, 3713, 60}, // Shawl of Eternal Forces
+				{10580, 346, 60}, // Shrunken Goblin Skull Earring
+				{27731, 998, 60}, // Dark Cloak of the Sky
+				{8752, 2599, 60}, // Carved Avian Mask
+				{24737, 86, 60}, // Drums of the Beast
+				{4563, 1328, 60}, // Singing Steel Boots
+				{2463, 970, 60}, // Pegasus Feather Cloak
+				{30540, 970, 60}, // Flowing Gossamer Cloak
+				{2191, 46, 60}, // Crown of Hatred
+				{25564, 61, 60}, // Frozen Turban
+				{8131, 226, 60}, // Wand of Filth
+				{6813, 1274, 60}, // Red Flower of Functionality
+				{6814, 1275, 60}, // Blue Flower of Functionality
+				{6815, 1276, 60}, // White Flower of Functionality
+				{6816, 1277, 60}, // Green Flower of Functionality
+				{6817, 1278, 60}, // Black Flower of Functionality
+				{26757, 774, 60}, // Ring of Resistance
+				{28954, 1277, 60}, // String of Beaded Slime
+				{28953, 1276, 60}, // Pearls of the Frozen Wind
+				{28955, 1274, 60}, // Crimson Headband
+				{26584, 2966, 60}, // Torque of the Wyrmlord
+				{26606, 2980, 60}, // Talisman of the Burrower
+				{26601, 2977, 60}, // Shadowed Storm Sphere
+				{10652, 1940, 60}, // Celestial Fists
+				{12623, 1940, 60}, // Gauntlets of Enlightenment
+				{4299, 411, 30}, // Blazing Vambraces
+				{5702, 191, 30}, // Earring of Blazing Energy
+				{28887, 2197, 30}, // Cloak of Icy Shadows
+				{28970, 2197, 30}, // Bone Chill Shield
+				{30565, 1975, 30}, // Crystallized Serpent Eye
+				{31366, 1975, 30}, // Cloak of Thorns
+				{20898, 3861, 30}, // Symbol of the Planemasters
+				{26774, 1463, 30}, // Gloves of the Crimson Sigil
+				{28975, 1461, 30}, // Orb of the Sky
+				{10948, 3864, 30}, // Timestone Adorned Ring
+				{26574, 2939, 15}, // Shadowsong Cloak
+				{8215, 2938, 15}, // Voice of the Serpent
+			};
+			for (const auto& duration : durations) {
+				if (item->ID == duration.item_id && spell_id == duration.spell_id) {
+					buff_duration_override = duration.minutes * 60 / 6; // Six-second buff ticks.
+					break;
+				}
+			}
+		}
+	}
+
 	//
 	// Switch #2 - execute the spell
 	//
@@ -2163,23 +2233,7 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 				return(false);
 			}
 			if (isproc || slot == CastingSlot::Item) {
-				int buff_duration_override = 0;
-				if (IsClient() && slot == CastingSlot::Item && inventory_slot != 0xFFFFFFFF && !isrecourse) {
-					const auto* instance = CastToClient()->GetInv()[inventory_slot];
-					const auto* item = instance ? instance->GetItem() : nullptr;
-					// Grim Aura and Haste are shared. Match both the item and its click spell.
-					if (item && (
-						(item->ID == 28920 && spell_id == 2980) || // Twilight Shroud
-						(item->ID == 26604 && spell_id == 2978) || // Koadic's Robe of Heightened Focus
-						(item->ID == 28104 && spell_id == 3107) || // Fervid Gloves of the Warder
-						(item->ID == 28661 && spell_id == 3713) || // Shawl of Eternal Forces
-						(item->ID == 10580 && spell_id == 346) ||  // Shrunken Goblin Skull Earring
-						(item->ID == 27731 && spell_id == 998) ||  // Dark Cloak of the Sky
-						(item->ID == 8752 && spell_id == 2599))) { // Carved Avian Mask
-						buff_duration_override = 60 * 60 / 6; // Buff ticks are six seconds.
-					}
-				}
-				if (!SpellOnTarget(spell_id, spell_target, false, true, resist_adjust, isproc, 0, isrecourse, recourse_level, buff_duration_override)) {
+				if (!SpellOnTarget(spell_id, spell_target, false, true, resist_adjust, isproc, 0, isrecourse, recourse_level, buff_duration_override, buff_applied)) {
 					if (IsDireCharmSpell(spell_id)) {
 						if (casting_spell_type == 1)
 							InterruptSpell();
@@ -2296,7 +2350,7 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 						Group *target_group = entity_list.GetGroupByMob(spell_target);
 						if (target_group)
 						{
-							target_group->CastGroupSpell(this, spell_id, isrecourse, recourse_level);
+							target_group->CastGroupSpell(this, spell_id, isrecourse, recourse_level, buff_duration_override);
 						}
 					}
 					else if (spell_target->IsRaidGrouped() && spell_target->IsClient())
@@ -2306,9 +2360,9 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 						if (target_raid) {
 							gid = target_raid->GetGroup(spell_target->GetName());
 							if (gid >= 0 && gid < MAX_RAID_GROUPS)
-								target_raid->CastGroupSpell(this, spell_id, gid, isrecourse, recourse_level);
+								target_raid->CastGroupSpell(this, spell_id, gid, isrecourse, recourse_level, buff_duration_override);
 							else
-								SpellOnTarget(spell_id, spell_target, false, false, 0, isproc, 0, true, recourse_level);
+								SpellOnTarget(spell_id, spell_target, false, false, 0, isproc, 0, true, recourse_level, buff_duration_override);
 						}
 					}
 					else
@@ -2317,19 +2371,19 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 						// too, but if not then we have to do that here.
 
 						if (spell_target != this) {
-							SpellOnTarget(spell_id, this, false, false, 0, isproc, 0, isrecourse, recourse_level);
+							SpellOnTarget(spell_id, this, false, false, 0, isproc, 0, isrecourse, recourse_level, buff_duration_override);
 #ifdef GROUP_BUFF_PETS
 							//pet too
 							if (GetPet() && HasPetAffinity() && !GetPet()->IsCharmedPet())
-								SpellOnTarget(spell_id, GetPet(), false, false, 0, isproc, 0, isrecourse, recourse_level);
+								SpellOnTarget(spell_id, GetPet(), false, false, 0, isproc, 0, isrecourse, recourse_level, buff_duration_override);
 #endif
 						}
 
-						SpellOnTarget(spell_id, spell_target, false, false, 0, isproc, 0, isrecourse, recourse_level);
+						SpellOnTarget(spell_id, spell_target, false, false, 0, isproc, 0, isrecourse, recourse_level, buff_duration_override);
 #ifdef GROUP_BUFF_PETS
 						//pet too
 						if (spell_target->GetPet() && HasPetAffinity() && !spell_target->GetPet()->IsCharmedPet())
-							SpellOnTarget(spell_id, spell_target->GetPet(), false, false, 0, isproc, 0, isrecourse, recourse_level);
+							SpellOnTarget(spell_id, spell_target->GetPet(), false, false, 0, isproc, 0, isrecourse, recourse_level, buff_duration_override);
 #endif
 					}
 				}
@@ -2345,7 +2399,7 @@ bool Mob::SpellFinished(uint16 spell_id, Mob *spell_target, CastingSlot slot, ui
 				else
 				{
 					// self only
-					SpellOnTarget(spell_id, this, false, false, 0, isproc, 0, isrecourse, recourse_level);
+					SpellOnTarget(spell_id, this, false, false, 0, isproc, 0, isrecourse, recourse_level, buff_duration_override);
 				}
 			}
 			break;
@@ -2849,7 +2903,7 @@ bool Mob::CancelMagicShouldAggro(uint16 spell_id, Mob* spelltar)
 // and if you don't want effects just return false. interrupting here will
 // break stuff
 //
-bool Mob::SpellOnTarget(uint16 spell_id, Mob* spelltar, bool reflect, bool use_resist_adjust, int16 resist_adjust, bool isproc, uint16 ae_caster_id, bool isrecourse, int recourse_spell_level, int buff_duration_override)
+bool Mob::SpellOnTarget(uint16 spell_id, Mob* spelltar, bool reflect, bool use_resist_adjust, int16 resist_adjust, bool isproc, uint16 ae_caster_id, bool isrecourse, int recourse_spell_level, int buff_duration_override, bool* buff_applied)
 {
 	// well we can't cast a spell on target without a target
 	if(!spelltar) {
@@ -3360,6 +3414,10 @@ bool Mob::SpellOnTarget(uint16 spell_id, Mob* spelltar, bool reflect, bool use_r
 		CalcBonuses();
 		return true; // We want the spell to finish casting.
 	}
+
+	// The buff slot was successfully assigned or refreshed.
+	if (buff_applied && buffslot >= 0)
+		*buff_applied = true;
 
 	// send the action packet again now that the spell is successful
 	// NOTE: this is what causes the buff icon to appear on the client, if
